@@ -27,11 +27,8 @@ const { generateSecureKey } = require(path.join(apiRoot, "bin/script/utils/secur
 const email = "codepush-dashboard@blueshyft.com.au";
 const accountName = "Blueshyft CodePush Dashboard";
 const dashboardAccessKeyName = "Google SSO dashboard gateway";
-const localPublisherAccessKeyName = "Local POS publisher";
 const dashboardAccessKeyLifetimeMs = 10 * 365.25 * 24 * 60 * 60 * 1000;
-const localPublisherAccessKeyLifetimeMs = 365.25 * 24 * 60 * 60 * 1000;
 const dashboardTokenFile = "/etc/codepush-dashboard-token.env";
-const localPublisherTokenFile = "/etc/codepush-local-publisher.env";
 
 function writeEnvFile(file, variable, value) {
   const temporaryFile = `${file}.${process.pid}.tmp`;
@@ -97,15 +94,9 @@ async function main() {
       dashboardAccessKeyLifetimeMs,
       "Server-side token for the Google-group-gated CodePush dashboard"
     );
-    const localPublisherAccessKey = await ensureAccessKey(
-      localPublisherAccessKeyName,
-      localPublisherAccessKeyLifetimeMs,
-      "Local POS CodePush publishing key"
-    );
 
     writeEnvFile(dashboardTokenFile, "CODEPUSH_ACCESS_TOKEN", dashboardAccessKey.name);
-    writeEnvFile(localPublisherTokenFile, "CODEPUSH_CLI_ACCESS_KEY", localPublisherAccessKey.name);
-    console.log(`Dashboard account ${email} is ready; separate dashboard and local-publisher keys are stored in root-only environment files.`);
+    console.log(`Dashboard account ${email} is ready; its key is stored in ${dashboardTokenFile} with mode 0600.`);
   } finally {
     await storage.dropAll();
   }
