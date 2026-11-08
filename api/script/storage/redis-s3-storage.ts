@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 import * as express from "express";
-import * as fs from "fs";
 import * as http from "http";
 import * as q from "q";
 import * as stream from "stream";
@@ -12,7 +11,6 @@ import * as storage from "./storage";
 import clone = storage.clone;
 import Promise = q.Promise;
 import { isPrototypePollutionKey } from "./storage";
-import path = require("path");
 import Redis from "ioredis";
 import { DeleteObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 
@@ -50,61 +48,84 @@ export class RedisS3Storage implements storage.Storage {
   private redisClient: Redis;
   private s3Client: S3Client;
   private _blobServerPromise: Promise<http.Server>;
-  private updatesDir: string = path.join(__dirname, "updates");
+  private saveStateQueue: globalThis.Promise<void> = globalThis.Promise.resolve();
+  private bucketName: string;
+  private cdnHost: string;
+  public readonly ready: globalThis.Promise<void>;
 
   constructor() {
+    const redisHost = process.env.REDIS_HOST || "127.0.0.1";
+    const redisPort = Number.parseInt(process.env.REDIS_PORT || "6379", 10);
+    const redisDb = Number.parseInt(process.env.REDIS_DB || "0", 10);
+    const awsRegion = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION;
+    this.bucketName = process.env.AWS_BUCKET_NAME || "";
+    this.cdnHost = (process.env.CDN_HOST || "").replace(/\/+$/, "");
+
+    if (!Number.isInteger(redisPort) || redisPort < 1 || redisPort > 65535) {
+      throw new Error("REDIS_PORT must be a valid TCP port");
+    }
+    if (!Number.isInteger(redisDb) || redisDb < 0) {
+      throw new Error("REDIS_DB must be a non-negative integer");
+    }
+    if (process.env.NODE_ENV === "production" && !process.env.REDIS_KEY) {
+      throw new Error("REDIS_KEY is required in production");
+    }
+    if (!awsRegion) throw new Error("AWS_REGION is required");
+    if (!this.bucketName) throw new Error("AWS_BUCKET_NAME is required");
+    if (!this.cdnHost) throw new Error("CDN_HOST is required");
+
+    const cdnUrl = new URL(this.cdnHost);
+    if (cdnUrl.protocol !== "https:" || cdnUrl.pathname !== "/" || cdnUrl.search || cdnUrl.hash) {
+      throw new Error("CDN_HOST must be an HTTPS origin without a path");
+    }
+
     this.redisClient = new Redis({
-      host: process.env.REDIS_HOST,
-      port: parseInt(process.env.REDIS_PORT),
-      db: parseInt(process.env.REDIS_DB)
+      host: redisHost,
+      port: redisPort,
+      db: redisDb,
+      password: process.env.REDIS_KEY,
     });
     this.s3Client = new S3Client({
-      region: process.env.AWS_REGION,
-      credentials: {
-        accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-        secretAccessKey: process.env.AWS_SECRET_ACCESS,
-      },
+      region: awsRegion,
     });
-    if (!fs.existsSync(this.updatesDir)) {
-      fs.mkdirSync(this.updatesDir);
-    }
-    this.loadStateAsync();
+    this.ready = this.loadStateAsync();
   }
 
-  private loadStateAsync(): globalThis.Promise<void> {
-    return this.redisClient.get("state").then((state) => {
-      if (!state) {
-        return;
-      }
-      const obj = JSON.parse(state);
+  private async loadStateAsync(): globalThis.Promise<void> {
+    const state = await this.redisClient.get("state");
+    if (!state) return;
 
-      RedisS3Storage.NextIdNumber = obj.NextIdNumber || 0;
-      this.accounts = obj.accounts || {};
-      this.apps = obj.apps || {};
-      this.deployments = obj.deployments || {};
-      this.deploymentKeys = obj.deploymentKeys || {};
-      this.blobs = obj.blobs || {};
-      this.accountToAppsMap = obj.accountToAppsMap || {};
-      this.appToAccountMap = obj.appToAccountMap || {};
-      Object.keys(this.accounts).forEach((v) => {
-        this.emailToAccountMap[this.accounts[v].email] = v
-      })
-      this.appToDeploymentsMap = obj.appToDeploymentsMap || {};
-      this.deploymentToAppMap = obj.deploymentToAppMap || {};
-      this.deploymentKeyToDeploymentMap = obj.deploymentKeyToDeploymentMap || {};
-      this.accessKeys = obj.accessKeys || {};
-      this.accessKeyToAccountMap = obj.accessKeyToAccountMap || {};
-      this.accountToAccessKeysMap = obj.accountToAccessKeysMap || {};
-      this.accessKeyNameToAccountIdMap = obj.accessKeyNameToAccountIdMap || {};
+    const obj = JSON.parse(state);
+
+    RedisS3Storage.NextIdNumber = obj.NextIdNumber || 0;
+    this.accounts = obj.accounts || {};
+    this.apps = obj.apps || {};
+    this.deployments = obj.deployments || {};
+    this.deploymentKeys = obj.deploymentKeys || {};
+    this.blobs = obj.blobs || {};
+    this.accountToAppsMap = obj.accountToAppsMap || {};
+    this.appToAccountMap = obj.appToAccountMap || {};
+    this.emailToAccountMap = {};
+    Object.keys(this.accounts).forEach((accountId) => {
+      const email = this.accounts[accountId].email;
+      if (email) this.emailToAccountMap[email.toLowerCase()] = accountId;
     });
+    this.appToDeploymentsMap = obj.appToDeploymentsMap || {};
+    this.deploymentToAppMap = obj.deploymentToAppMap || {};
+    this.deploymentKeyToDeploymentMap = obj.deploymentKeyToDeploymentMap || {};
+    this.accessKeys = obj.accessKeys || {};
+    this.accessKeyToAccountMap = obj.accessKeyToAccountMap || {};
+    this.accountToAccessKeysMap = obj.accountToAccessKeysMap || {};
+    this.accessKeyNameToAccountIdMap = obj.accessKeyNameToAccountIdMap || {};
   }
 
-  private async saveStateAsync(): globalThis.Promise<void> {
+  private saveStateAsync(): globalThis.Promise<void> {
     const obj = {
       NextIdNumber: RedisS3Storage.NextIdNumber,
       accounts: this.accounts,
       apps: this.apps,
       deployments: this.deployments,
+      emailToAccountMap: this.emailToAccountMap,
       blobs: this.blobs,
       accountToAppsMap: this.accountToAppsMap,
       appToAccountMap: this.appToAccountMap,
@@ -118,11 +139,15 @@ export class RedisS3Storage implements storage.Storage {
     };
     const str = JSON.stringify(obj);
 
-    this.redisClient.set("state", str);
+    this.saveStateQueue = this.saveStateQueue
+      .catch(() => undefined)
+      .then(() => this.redisClient.set("state", str))
+      .then(() => undefined);
+    return this.saveStateQueue;
   }
 
   public checkHealth(): Promise<void> {
-    return q(<void>null);
+    return q(this.ready).then(() => q(this.redisClient.ping())).then(() => q(<void>null));
   }
 
   public addAccount(account: storage.Account): Promise<string> {
@@ -140,8 +165,7 @@ export class RedisS3Storage implements storage.Storage {
     this.emailToAccountMap[email] = account.id;
     this.accounts[account.id] = account;
 
-    this.saveStateAsync();
-    return q(account.id);
+    return q(this.saveStateAsync()).then(() => q(account.id));
   }
 
   public getAccount(accountId: string): Promise<storage.Account> {
@@ -153,11 +177,8 @@ export class RedisS3Storage implements storage.Storage {
   }
 
   public getAccountByEmail(email: string): Promise<storage.Account> {
-    for (const id in this.accounts) {
-      if (this.accounts[id].email === email) {
-        return q(clone(this.accounts[id]));
-      }
-    }
+    const accountId = this.emailToAccountMap[email.toLowerCase()];
+    if (accountId && this.accounts[accountId]) return q(clone(this.accounts[accountId]));
 
     return RedisS3Storage.getRejectedPromise(storage.ErrorCode.NotFound);
   }
@@ -167,7 +188,7 @@ export class RedisS3Storage implements storage.Storage {
 
     return this.getAccountByEmail(email).then((account: storage.Account) => {
       merge(this.accounts[account.id], updates);
-      this.saveStateAsync();
+      return q(this.saveStateAsync()).then(() => undefined);
     });
   }
 
@@ -210,9 +231,7 @@ export class RedisS3Storage implements storage.Storage {
 
     this.apps[app.id] = app;
 
-    this.saveStateAsync();
-
-    return q(clone(app));
+    return q(this.saveStateAsync()).then(() => q(clone(app)));
   }
 
   public getApps(accountId: string): Promise<storage.App[]> {
@@ -272,9 +291,7 @@ export class RedisS3Storage implements storage.Storage {
       const accountApps = this.accountToAppsMap[accountId];
       accountApps.splice(accountApps.indexOf(appId), 1);
 
-      this.saveStateAsync();
-
-      return q(<void>null);
+      return q(this.saveStateAsync()).then(() => q(<void>null));
     });
   }
 
@@ -288,8 +305,7 @@ export class RedisS3Storage implements storage.Storage {
     this.removeIsCurrentAccountProperty(app);
     merge(this.apps[app.id], app);
 
-    this.saveStateAsync();
-    return q(<void>null);
+    return q(this.saveStateAsync()).then(() => q(<void>null));
   }
 
   public transferApp(accountId: string, appId: string, email: string): Promise<void> {
@@ -388,8 +404,7 @@ export class RedisS3Storage implements storage.Storage {
     this.deployments[deployment.id] = deployment;
     this.deploymentKeyToDeploymentMap[deployment.key] = deployment.id;
 
-    this.saveStateAsync();
-    return q(deployment.id);
+    return q(this.saveStateAsync()).then(() => q(deployment.id));
   }
 
   public getDeploymentInfo(deploymentKey: string): Promise<storage.DeploymentInfo> {
@@ -410,7 +425,6 @@ export class RedisS3Storage implements storage.Storage {
   }
 
   public getPackageHistoryFromDeploymentKey(deploymentKey: string): Promise<storage.Package[]> {
-    console.log(this.deploymentKeyToDeploymentMap);
     const deploymentId: string = this.deploymentKeyToDeploymentMap[deploymentKey];
     if (!deploymentId || !this.deployments[deploymentId]) {
       return RedisS3Storage.getRejectedPromise(storage.ErrorCode.NotFound);
@@ -456,8 +470,7 @@ export class RedisS3Storage implements storage.Storage {
     const appDeployments = this.appToDeploymentsMap[appId];
     appDeployments.splice(appDeployments.indexOf(deploymentId), 1);
 
-    this.saveStateAsync();
-    return q(<void>null);
+    return q(this.saveStateAsync()).then(() => q(<void>null));
   }
 
   public updateDeployment(accountId: string, appId: string, deployment: storage.Deployment): Promise<void> {
@@ -470,8 +483,7 @@ export class RedisS3Storage implements storage.Storage {
     delete deployment.package; // No-op if a package update is attempted through this method
     merge(this.deployments[deployment.id], deployment);
 
-    this.saveStateAsync();
-    return q(<void>null);
+    return q(this.saveStateAsync()).then(() => q(<void>null));
   }
 
   public commitPackage(accountId: string, appId: string, deploymentId: string, appPackage: storage.Package): Promise<storage.Package> {
@@ -495,8 +507,7 @@ export class RedisS3Storage implements storage.Storage {
     deployment.packageHistory.push(appPackage);
     appPackage.label = "v" + deployment.packageHistory.length;
 
-    this.saveStateAsync();
-    return q(clone(appPackage));
+    return q(this.saveStateAsync()).then(() => q(clone(appPackage)));
   }
 
   public clearPackageHistory(accountId: string, appId: string, deploymentId: string): Promise<void> {
@@ -508,8 +519,7 @@ export class RedisS3Storage implements storage.Storage {
     delete deployment.package;
     (<any>deployment).packageHistory = [];
 
-    this.saveStateAsync();
-    return q(<void>null);
+    return q(this.saveStateAsync()).then(() => q(<void>null));
   }
 
   public getPackageHistory(accountId: string, appId: string, deploymentId: string): Promise<storage.Package[]> {
@@ -533,9 +543,7 @@ export class RedisS3Storage implements storage.Storage {
 
     deployment.package = history[history.length - 1];
     deployment.packageHistory = history;
-    this.saveStateAsync();
-
-    return q(<void>null);
+    return q(this.saveStateAsync()).then(() => q(<void>null));
   }
 
   public addBlob(blobId: string, stream: stream.Readable, streamLength: number): Promise<string> {
@@ -543,7 +551,7 @@ export class RedisS3Storage implements storage.Storage {
       .Promise<string>((resolve, reject) => {
         this.s3Client
           .send(new PutObjectCommand({
-            Bucket: process.env.AWS_BUCKET_NAME,
+            Bucket: this.bucketName,
             Key: `codepush/${blobId}`,
             Body: stream,
             ContentLength: streamLength,
@@ -554,11 +562,9 @@ export class RedisS3Storage implements storage.Storage {
           .catch(reject);
       })
       .then(() => {
-        this.blobs[blobId] = `${process.env.CDN_HOST}/codepush/${blobId}`;
+        this.blobs[blobId] = `${this.cdnHost}/codepush/${blobId}`;
 
-        this.saveStateAsync();
-
-        return blobId;
+        return q(this.saveStateAsync()).then(() => blobId);
       });
   }
 
@@ -575,8 +581,8 @@ export class RedisS3Storage implements storage.Storage {
 
   public removeBlob(blobId: string): Promise<void> {
     const params = {
-      Bucket: process.env.AWS_BUCKET_NAME,
-      Key: blobId,
+      Bucket: this.bucketName,
+      Key: `codepush/${blobId}`,
     };
 
     return q
@@ -590,9 +596,7 @@ export class RedisS3Storage implements storage.Storage {
       })
       .then(() => {
         delete this.blobs[blobId];
-        this.saveStateAsync();
-
-        return q(<void>null);
+        return q(this.saveStateAsync()).then(() => q(<void>null));
       });
   }
 
@@ -621,9 +625,7 @@ export class RedisS3Storage implements storage.Storage {
     this.accessKeys[accessKey.id] = accessKey;
     this.accessKeyNameToAccountIdMap[accessKey.name] = { accountId, expires: accessKey.expires };
 
-    this.saveStateAsync();
-
-    return q(accessKey.id);
+    return q(this.saveStateAsync()).then(() => q(accessKey.id));
   }
 
   public getAccessKey(accountId: string, accessKeyId: string): Promise<storage.AccessKey> {
@@ -667,8 +669,7 @@ export class RedisS3Storage implements storage.Storage {
         accessKeyIds.splice(index, /*deleteCount*/ 1);
       }
 
-      this.saveStateAsync();
-      return q(<void>null);
+      return q(this.saveStateAsync()).then(() => q(<void>null));
     }
 
     return RedisS3Storage.getRejectedPromise(storage.ErrorCode.NotFound);
@@ -684,8 +685,7 @@ export class RedisS3Storage implements storage.Storage {
         merge(this.accessKeys[accessKey.id], accessKey);
         this.accessKeyNameToAccountIdMap[accessKey.name].expires = accessKey.expires;
 
-        this.saveStateAsync();
-        return q(<void>null);
+        return q(this.saveStateAsync()).then(() => q(<void>null));
       }
     }
 
@@ -693,21 +693,24 @@ export class RedisS3Storage implements storage.Storage {
   }
 
   public dropAll(): Promise<void> {
-    if (this._blobServerPromise) {
-      return this._blobServerPromise.then((server: http.Server) => {
-        const deferred: q.Deferred<void> = q.defer<void>();
-        server.close((err?: Error) => {
-          if (err) {
-            deferred.reject(err);
-          } else {
-            deferred.resolve();
-          }
-        });
-        return deferred.promise;
-      });
-    }
+    const closeBlobServer = this._blobServerPromise
+      ? this._blobServerPromise.then((server: http.Server) => {
+          const deferred: q.Deferred<void> = q.defer<void>();
+          server.close((err?: Error) => {
+            if (err) {
+              deferred.reject(err);
+            } else {
+              deferred.resolve();
+            }
+          });
+          return deferred.promise;
+        })
+      : q<void>(null);
 
-    return q(<void>null);
+    return q.all([closeBlobServer, q(this.redisClient.quit())]).then(() => {
+      this.s3Client.destroy();
+      return q<void>(null);
+    });
   }
 
   private addIsCurrentAccountProperty(app: storage.App, accountId: string): void {

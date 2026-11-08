@@ -3,11 +3,12 @@
 
 import * as express from "express";
 import * as defaultServer from "./default-server";
+import * as storage from "./storage/storage";
 
 const https = require("https");
 const fs = require("fs");
 
-defaultServer.start(function (err: Error, app: express.Express) {
+defaultServer.start(function (err: Error, app: express.Express, storageApi: storage.Storage) {
   if (err) {
     throw err;
   }
@@ -34,4 +35,19 @@ defaultServer.start(function (err: Error, app: express.Express) {
   }
 
   server.setTimeout(0);
+
+  let shuttingDown: boolean = false;
+  const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    server.close((closeError?: Error) => {
+      storageApi.dropAll()
+        .then(() => process.exit(closeError ? 1 : 0))
+        .catch(() => process.exit(1));
+    });
+    setTimeout(() => process.exit(1), 30000).unref();
+  };
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 });

@@ -1,144 +1,52 @@
-# CodePush Server
+# Blueshyft CodePush API
 
-The CodePush Server is a Node.js application that powers the CodePush Service. It allows users to deploy and manage over-the-air updates for their react-native applications in a self-hosted environment.
+This Node.js service implements the standalone CodePush API and remains compatible with the React Native CodePush client. The Blueshyft deployment uses the Redis/S3 storage adapter in `script/storage/redis-s3-storage.ts`.
 
-Please refer to [react-native-code-push](https://github.com/microsoft/react-native-code-push) for instructions on how to onboard your application to CodePush.
+## Production layout
 
-## Deployment
+- API: `https://codepush.blueshyft.com.au`, routed by Nginx to a loopback Node service on `general`.
+- Dashboard: `https://codepush-admin.blueshyft.com.au`, handled by the separate `code-push-frontend` Google SSO gateway.
+- Redis: local to `general`, loopback-only, authenticated, AOF enabled. Backend state uses database 0; dashboard sessions use database 1.
+- Package storage: private S3 bucket in `ap-southeast-2`; package downloads use `https://codepush-assets.blueshyft.com.au` through CloudFront.
+- AWS access: the EC2 instance role grants the backend access only to CodePush package and backup prefixes. Do not set long-lived AWS access keys.
 
-### Local
+The current Azure deployment is left untouched for existing POS binaries. This AWS instance starts with a new, empty CodePush state; Azure accounts and release history are not copied.
 
-#### Prerequisites
+## Configure
 
-The CodePush Server requires Azure Blob Storage to operate. For the local setup, there is an option to use emulated local storage with Azurite. 
-Please follow Azurite [official documentation](https://learn.microsoft.com/en-us/azure/storage/common/storage-use-azurite) to [install](https://learn.microsoft.com/en-us/azure/storage/common/storage-use-azurite?tabs=visual-studio#install-azurite) and [run](https://learn.microsoft.com/en-us/azure/storage/common/storage-use-azurite?tabs=visual-studio#running-azurite-from-the-command-line) it locally.
-Additionally, you need to specify [EMULATED](ENVIRONMENT.md#emulated) flag equals true in the environmental variables.
+Copy `.env.example` to a local environment file for development. Production values are supplied through a root-owned environment file on `general`; do not commit it.
 
-#### Steps
-To run the CodePush Server locally, follow these steps:
+Required values include `CODE_PUSH_SERVER_URL`, `AWS_BUCKET_NAME`, `AWS_REGION`, `CDN_HOST`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_DB`, `REDIS_KEY`, and `USE_REDIS_AUTH=true`. The full variable list and requirements are in [`ENVIRONMENT.md`](./ENVIRONMENT.md).
 
-1. Clone the CodePush Service repository to your local machine.
+For CLI account registration/login, configure a GitHub or Microsoft OAuth application with callbacks on `https://codepush.blueshyft.com.au`. The dashboard's Google login and group allowlist are handled by the separate frontend gateway.
 
-2. Copy the `.env.example` file to a new file named `.env` in the root directory:
-   ````bash
-   cp .env.example .env
-   ````
-   Fill in the values for each environment variable in the `.env` file according to your development or production setup.
-3. Install all necessary dependencies:
-   ````bash
-   npm install
-   ````
-4. Compile the server code:
-   ````bash
-   npm run build
-   ````
-5. Launch the server with the environment-specific start command:
-   ````bash
-   npm run start:env
-   ````
+- GitHub: homepage `https://codepush.blueshyft.com.au`, callback `https://codepush.blueshyft.com.au/auth/callback/github`.
+- Microsoft work accounts: `https://codepush.blueshyft.com.au/auth/callback/azure-ad`.
+- Microsoft personal accounts: `https://codepush.blueshyft.com.au/auth/callback/microsoft`.
 
-By default, local CodePush server runs on HTTP. To run CodePush Server on HTTPS:
+## Build and run
 
-1. Create a `certs` directory and place `cert.key` (private key) and `cert.crt` (certificate) files there.
-2. Set environment variable [HTTPS](./ENVIRONMENT.md#https) to true.
- 
-> **Warning!** When hosting CodePush on Azure App Service HTTPS is enabled by default.
+Requires Node.js 24 or later.
 
-For more detailed instructions and configuration options, please refer to the [ENVIRONMENT.md](./ENVIRONMENT.md) file.
-
-### Azure
-
-CodePush Server is designed to run as [Azure App Service](https://learn.microsoft.com/en-us/azure/app-service/overview).
-
-#### Prerequisites
-
-To deploy CodePush to Azure, an active Azure account and subscription are needed. 
-For more information, follow Azure's [official documentation](https://azure.microsoft.com/en-us/get-started/).
-During the deployment process, the included bicep script will create bare minimum Azure services needed to run CodePush Server including:
-1. Service plan
-2. App Service
-3. Storage account
-
-Additionally, for user authentication, a GitHub or Microsoft OAuth application is needed. 
-More detailed instructions on how to set up one can be found in the section [OAuth Apps](#oauth-apps).
-
-#### Steps
-
-**NOTE** Please be aware of [project-suffix naming limitations](#project-suffix) for resources in Azure .
-
-1. Login to your Azure account: `az login`
-2. Select subscription for deployment: `az account set --subscription <subscription-id>`
-3. Create resource group for CodePush resources: `az group create --name <resource-group-name> --location <az-location eg. eastus>`
-4. Deploy infrastructure with the next command: `az deployment group create --resource-group <resource-group-name> --template-file ./codepush-infrastructure.bicep --parameters project_suffix=<project-suffix> az_location=<az-location eg. eastus> github_client_id=<github-client-id> github_client_secret=<github-client-secret> microsoft_client_id=<microsoft-client-id> microsoft_client_secret=<microsoft-client-secret>`. OAuth parameters (both GitHub and Microsoft) are optional. It is possible to specify them after the deployment in environment settings of Azure WebApp.
-5. Deploy CodePush to the Azure WebApp created during infrastructure deployment. Follow the Azure WebApp [official documentation](https://learn.microsoft.com/en-us/azure/app-service/) "Deployment and configuration" section for detailed instructions.
-
-> **Warning!** The created Azure Blob Storage has default access settings. 
-> This means that all users within the subscription can access the storage account tables. 
-> Adjusting the storage account access settings to ensure proper security is the responsibility of the owner.
-
-## Configure react-native-code-push
-
-In order for [react-native-code-push](https://github.com/microsoft/react-native-code-push) to use your server, additional configuration value is needed.
-
-### Android
-
-in `strings.xml`, add following line, replacing `server-url` with your server.
-
-```
-<string moduleConfig="true" name="CodePushServerUrl">server-url</string>
+```bash
+npm ci
+npm run build
+npm run start:env
 ```
 
-### iOS
+In production, run the API as a separate `systemd` service bound to `127.0.0.1:3000`, behind Nginx TLS. The backend must finish restoring its Redis state before it accepts requests. Redis writes complete before management requests return; S3 keys use the `codepush/` prefix and downloads are served through CloudFront.
 
-in `Info.plist` file, add following lines, replacing `server-url` with your server.
+## Configure React Native CodePush
 
-```
+Point each iOS `Info.plist` entry and Android `strings.xml` value at the API origin:
+
+```xml
 <key>CodePushServerURL</key>
-<string>server-url</string>
+<string>https://codepush.blueshyft.com.au</string>
 ```
 
-## OAuth apps
+Each CodePush app/deployment on the new server has fresh keys. The POS IPA must include the AWS API URL and its matching deployment key.
 
-CodePush uses GitHub and Microsoft as identity providers, so for authentication purposes, you need to have an OAuth App registration for CodePush. 
-Client id and client secret created during registration should be provided to the CodePush server in environment variables. 
-Below are instructions on how to create OAuth App registrations.
+## CLI
 
-### GitHub
-
-1. Go to https://github.com/settings/developers
-1. Click on `New OAuth App`
-1. `Homepage URL` parameter will be the same as URL of your CodePush application on Azure - `https://codepush-<project-suffix>.azurewebsites.net` (for local development it will be either http://localhost:3000 or https://localhost:8443)
-1. `Authorization callback URL` will be `https://codepush-<project-suffix>.azurewebsites.net/auth/callback/github` (for local development it will be either http://localhost:3000/auth/callback/github or https://localhost:8443/auth/callback/github)
-
-### Microsoft
-
-Both work and personal accounts use the same application for authentication. The only difference is property `Supported account types` that is set when creating the app.
-
-1. Register an Azure Registered Application following [official guideline](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app#register-an-application)
-1. For option `Supported account types`:
-   1. If you want to support both Personal and Work accounts, select `Accounts in any organizational directory (Any Microsoft Entra ID tenant - Multitenant) and personal Microsoft accounts (e.g. Skype, Xbox)`
-   1. If you want to only support Work accounts, choose either `Accounts in this organizational directory only (<your directory> - Single tenant)` or `Accounts in any organizational directory (Any Microsoft Entra ID tenant - Multitenant)` depending if you want to support Single or Multitenant authorization. Make sure to set `MICROSOFT_TENANT_ID` envrionment variable in case of using single tenant application.
-   1. If you want to only support Personal accounts, select `Personal Microsoft accounts only`
-1. Set up Redirect URI(s) depending on the choice you made for `Supported account types`. If you choose both Personal and Work accounts, you need to add both redirect URIs, otherwise just one of the ones:
-   1. Personal account: `https://codepush-<project-suffix>.azurewebsites.net/auth/callback/microsoft` (for local development it will be either http://localhost:3000/auth/callback/microsoft or https://localhost:8443/auth/callback/microsoft)
-   1. Work account: `https://codepush-<project-suffix>.azurewebsites.net/auth/callback/azure-ad` (for local development it will be http://localhost:3000/auth/callback/azure-ad or https://localhost:8443/auth/callback/azure-ad)
-1. Generate secret following this [official guideline](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app#add-credentials)
-
-## Naming limitations
-
-### project-suffix
-
-1. Only letters are allowed.
-1. Maximum 15 characters.
-
-## Metrics
-
-Installation metrics allow monitoring release activity via the CLI. For detailed usage instructions, please refer to the [CLI documentation](../cli/README.md#development-parameter).
-
-Redis is required for Metrics to work.
-
-### Steps
-
-1. Install Redis by following [official installation guide](https://redis.io/docs/latest/operate/oss_and_stack/install/install-redis/).
-1. TLS is required. Follow [official Redis TLS run guide](https://redis.io/docs/latest/operate/oss_and_stack/management/security/encryption/#running-manually).
-1. Set the necessary environment variables for [Redis](./ENVIRONMENT.md#redis).
+Use the matching `code-push-standalone` CLI to register the POS app, create deployments, publish Staging updates, promote releases, inspect history, and roll back. During the fleet transition, publish new OTA updates to AWS only; Azure remains online with its existing releases for old binaries.

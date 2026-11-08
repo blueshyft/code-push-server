@@ -1,0 +1,10 @@
+.env
+.test.env
+*.pem
+certs/
+node_modules/
+bin/
+coverage/
+__azurite_db_*
+__blobstorage__/
+__queuestorage__/

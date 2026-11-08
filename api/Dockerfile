@@ -1,30 +1,20 @@
-FROM node:18.18.0-alpine3.18
+FROM node:24-alpine AS build
 
 WORKDIR /app
-
-# Copy package files first
-COPY package*.json ./
-
-# Install dependencies
-RUN npm install
-
-
-# Copy source code
+COPY package.json package-lock.json ./
+RUN npm ci
 COPY . .
+RUN npm run build
 
+FROM node:24-alpine AS runtime
 
-# Build the API (with verbose output for debugging)
-RUN npm run build || (echo "Build failed" && ls -la && exit 1)
+WORKDIR /app
+ENV NODE_ENV=production
+ENV API_PORT=3000
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+COPY --from=build /app/bin ./bin
 
-
-# For debugging, list contents
-RUN ls -la && ls -la bin
-
-
-#COPY api/bin /app/bin
-
-#keep the container alive
-
-CMD [ "npm", "run", "start:env"]
-
-#CMD [ "tail", "-f", "/dev/null" ]
+USER node
+EXPOSE 3000
+CMD ["node", "./bin/script/server.js"]

@@ -1,22 +1,23 @@
-# Security
+# Blueshyft CodePush security notes
 
-This document outlines a minimal configuration for setting up a CodePush standalone server, primarily intended for demonstration purposes. Please note that for a production environment, additional security measures are necessary to protect the system against potential threats. The recommendations provided here should be treated as guidelines and not an exhaustive security manual.
+The default server in this fork uses local Redis for service metadata and S3 for update packages. Azure storage classes remain only as upstream source; they are not used by the AWS server path.
 
-## Implementing DDoS Protection
+## AWS credentials and storage
 
-By design, CodePush can handle a large volume of requests from mobile devices. DDoS (Distributed Denial of Service) protection is a critical component to ensure the availability and stability of your service. However, this setup does not include comprehensive DDoS protection. It is the customer's responsibility to implement appropriate measures. You can find more information about DDoS protection in the official Azure documentation:
+- Use the EC2 instance profile for S3; do not configure long-lived AWS keys.
+- Keep S3 Block Public Access enabled. Grant CloudFront Origin Access Control `GetObject` only for `codepush/*`; keep Redis backups under a separate private `backups/` prefix.
+- Scope the instance role to this bucket and the package/backup prefixes. On the shared `general` host, all local processes can retrieve the instance role's permissions.
+- The CloudFront CDN uses a custom ACM certificate and a TLS 1.2 minimum. See AWS's [CloudFront viewer-certificate reference](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ViewerCertificate.html).
 
-- [Azure DDoS Protection Overview](https://learn.microsoft.com/en-us/azure/ddos-protection/ddos-protection-overview)
-- [Azure Front Door DDoS Protection](https://learn.microsoft.com/en-us/azure/frontdoor/front-door-ddos)
-- [Network Security for Azure App Service](https://learn.microsoft.com/en-us/azure/app-service/network-secure-outbound-traffic-azure-firewall)
+## Host and Redis
 
-## Proper Secret Management
+- Do not run Docker on `general`. Run the API and dashboard as separate systemd services; keep Redis bound to loopback.
+- Require Redis authentication, enable AOF persistence, and use separate Redis databases/prefixes for CodePush state and dashboard sessions.
+- Keep production environment files and Google service-account keys root-owned and out of the repository, Docker context, and build output.
 
-All secrets used in the system should be handled with the utmost care. They must be stored securely and accessible only to authorized consumers. The proper management of secrets is beyond the scope of this document and is the responsibility of the customer.
+## Authentication and operations
 
-## Adopting Security Best Practices for System Components
-
-It is essential to review and apply security best practices for all system components. As this setup is minimal, it is the customer’s responsibility to harden the system for production use.
-
-- [Azure Storage Security Recommendations](https://learn.microsoft.com/en-us/azure/storage/blobs/security-recommendations)
-- [Azure WebApp Security Best Practices](https://learn.microsoft.com/en-us/azure/app-service/overview-security)
+- The dashboard checks Google Group membership at login and on dashboard API requests. Directory API errors fail closed; members removed from the group lose dashboard access after the short membership cache expires.
+- The dashboard's server-side CodePush access key is shared by its approved group. CodePush audit events therefore identify the dashboard account; CLI actions use individual credentials.
+- Do not enable `DEBUG_DISABLE_AUTH` in production. Rotate expired or exposed CodePush access keys and OAuth credentials.
+- The upstream CodePush repository is archived and unsupported by Microsoft; Blueshyft owns review and maintenance of this fork.

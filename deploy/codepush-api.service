@@ -1,0 +1,35 @@
+[Unit]
+Description=Blueshyft CodePush API
+After=network-online.target redis-server.service
+Requires=redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=codepush-server
+Group=codepush-server
+WorkingDirectory=/opt/blueshyft/code-push-server/api
+EnvironmentFile=/etc/codepush/api.env
+EnvironmentFile=/etc/codepush/redis.env
+Environment=NODE_ENV=production
+Environment=API_PORT=3000
+Environment=TRUST_PROXY=loopback
+Environment=PATH=/opt/node-v24.22.1/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node /opt/blueshyft/code-push-server/api/bin/script/server.js
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=35s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

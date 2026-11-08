@@ -36,7 +36,9 @@ export function start(done: (err?: any, server?: express.Express, storage?: Stor
 
   q<void>(null)
     .then(async () => {
-      storage = new RedisS3Storage();
+      const redisStorage = new RedisS3Storage();
+      storage = redisStorage;
+      await redisStorage.ready;
     })
     .then(() => {
       const app = express();

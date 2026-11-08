@@ -1,31 +1,45 @@
-version: "3.8"
-
+# Local development only. Production on general uses apt-installed Redis and systemd; do not run Docker there.
 services:
   redis:
-    image: redis:latest
-    container_name: redis
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_KEY:?Set REDIS_KEY in the local .env file}"]
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     environment:
-      - REDIS_HOST=${REDIS_HOST}
-      - REDIS_PORT=${REDIS_PORT}
-      - REDIS_KEY=${REDIS_KEY}
+      REDIS_KEY: ${REDIS_KEY:?Set REDIS_KEY in the local .env file}
     volumes:
       - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_KEY}\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  code-push:
-    build: .
-    container_name: code-push-server
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
     ports:
-      - "${SERVER_PORT:-3000}:3000"
+      - "127.0.0.1:${API_PORT:-3000}:3000"
     environment:
-      - NODE_ENV=${NODE_ENV:-production}
-      - REDIS_HOST=redis
-      - REDIS_PORT=${REDIS_PORT:-6379}
-      - REDIS_KEY=${REDIS_KEY}
-      - SERVER_PORT=${SERVER_PORT:-3000}
+      NODE_ENV: development
+      API_PORT: 3000
+      CODE_PUSH_SERVER_URL: ${CODE_PUSH_SERVER_URL:-http://localhost:3000}
+      AWS_BUCKET_NAME: ${AWS_BUCKET_NAME:?Set a development bucket in the local .env file}
+      AWS_REGION: ${AWS_REGION:-ap-southeast-2}
+      CDN_HOST: ${CDN_HOST:?Set a development CloudFront host in the local .env file}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_DB: 0
+      REDIS_KEY: ${REDIS_KEY:?Set REDIS_KEY in the local .env file}
+      USE_REDIS_AUTH: "true"
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      MICROSOFT_CLIENT_ID: ${MICROSOFT_CLIENT_ID:-}
+      MICROSOFT_CLIENT_SECRET: ${MICROSOFT_CLIENT_SECRET:-}
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
 
 volumes:
   redis-data:

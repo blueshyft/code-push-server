@@ -1,77 +1,30 @@
 # Environment
 
-The CodePush Server is configured using environment variables.
+The Blueshyft fork's default server uses `RedisS3Storage`: Redis stores CodePush accounts, apps, deployments, release history, and access-key metadata; S3 stores update packages and manifests. Azure storage settings are not used by this default server.
 
-Currently, the following environment variables are available. For convenience, we will also load the server environment from any '.env' file in the api directory, and the test environment from any '.test.env' file in the root directory.
+## Required storage settings
 
-## Mandatory parameters
+- `AWS_BUCKET_NAME`: dedicated private package bucket.
+- `AWS_REGION`: bucket region (`ap-southeast-2` for Blueshyft).
+- `CDN_HOST`: HTTPS CloudFront origin for package downloads, with no path or trailing slash.
+- `REDIS_HOST`, `REDIS_PORT`, `REDIS_DB`: Redis endpoint and logical database. On `general`, use `127.0.0.1`, port `6379`, database `0`.
+- `REDIS_KEY`: Redis password. The service on `general` reads it from `/etc/codepush/redis.env`.
+- `USE_REDIS_AUTH=true`: also authenticate the Redis cache/metrics client.
 
-### Storage
+In production on EC2, the AWS SDK uses the instance profile attached to `general`. Do not configure static AWS access-key environment variables. The role is limited to the CodePush bucket's `codepush/` and `backups/` prefixes.
 
-#### Local
+## Server and CLI authentication
 
-#### S3
+- `CODE_PUSH_SERVER_URL`: public API origin, `https://codepush.blueshyft.com.au`.
+- `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`, or `MICROSOFT_CLIENT_ID` and `MICROSOFT_CLIENT_SECRET`: backend OAuth provider configuration used by the standalone CLI's account registration/login flows.
+- `CORS_ORIGIN`: dashboard origin (`https://codepush-admin.blueshyft.com.au`). The dashboard's Google OAuth/group authentication is implemented in the separate `code-push-frontend` service.
 
-- `AWS_BUCKET_NAME`: The name of your AWS S3 bucket
-- `AWS_ACCESS_KEY_ID`: Your AWS access key ID
-- `AWS_SECRET_ACCESS`: Your AWS secret access key
-- `AWS_REGION`: The AWS region where your S3 bucket is located
+## Optional settings
 
-### Authentication
+- `HTTPS`: enable the backend's built-in HTTPS listener for local deployments. Production terminates TLS in Nginx.
+- `LOGGING`: enable request logs. Keep disabled in production unless actively diagnosing an issue.
+- `DEBUG_DISABLE_AUTH`: local development only; never enable in production.
+- `DEBUG_USER_ID`: local development helper when debug authentication is enabled.
+- `DISABLE_ACQUISITION`, `DISABLE_MANAGEMENT`, `ENABLE_ACCOUNT_REGISTRATION`, `UPLOAD_SIZE_LIMIT_MB`, and `ENABLE_PACKAGE_DIFFING`: adjust API behavior.
 
-- `CODE_PUSH_SERVER_URL`: The URL of your server, for local deployment it will be either http://localhost:3000 or https://localhost:8443. For Azure it will be your Azure App URL
-
-#### GitHub OAuth
-
-- `GITHUB_CLIENT_ID`
-- `GITHUB_CLIENT_SECRET`
-
-#### Microsoft OAuth
-
-- `MICROSOFT_CLIENT_ID`
-- `MICROSOFT_CLIENT_SECRET`
-
-## Optional parameters
-
-### HTTPS
-
-- `HTTPS`: Set to 'true' to enable HTTPS for local deployment
-
-### Debugging
-
-- `LOGGING`: Turn on CodePush-specific logging of API and Storage requests. If this is insufficient, Azure Storage and Express also have their own configurable logging features.
-- `DEBUG_DISABLE_AUTH`: Disable the OAuth autentication route, allowing you to make requests as anybody without authorizing. Do not set this without going through the proper channels (see section Disabling Auth)
-- `DEBUG_USER_ID`: Backend id of user to behave as during the debugging session
-
-### Redis
-
-To enable the Redis caching layer, set:
-
-- `REDIS_HOST`: The IP address where the Redis server is hosted (e.g.: codepush.redis.cache.windows.net)
-- `REDIS_PORT`: The port which Redis is listening on (usually 6379 for HTTP and 6380 for HTTPS). Note that node_redis does not support HTTPS natively.
-
-If your Redis instance requires authentication, set the following:
-
-- `USE_REDIS_AUTH`: Set to 'true' to enable authentication for Redis connections.
-- `REDIS_KEY` (If authentication is enabled for Redis): The key used to authenticate requests to the Redis cache.
-
-### Other
-
-- `DISABLE_ACQUISITION`: Set to 'true' to disable acquisition routes
-- `DISABLE_MANAGEMENT`: Set to 'true' to disable management routes
-- `ENABLE_ACCOUNT_REGISTRATION`: Set to 'false' in order to disable account registration
-- `TIMEOUT`: (For unit tests) Set to a number (in ms) to override the default mocha timeout
-- `APP_INSIGHTS_INSTRUMENTATION_KEY`: Set to the App Insights Instrumentation Key to enable telemetry
-- `LOG_INVALID_JSON_REQUESTS`: Set to 'true' to log raw request data to AppInsights when JSON parsing errors occur.
-- `UPLOAD_SIZE_LIMIT_MB`: Set to the max number of megabytes allowed for file uploads. Defaults to 200 if unspecified.
-
-To enable generating diffs for releases:
-
-- `ENABLE_PACKAGE_DIFFING`: Set to 'true'
-
-To enable KeyVault credential resolution, set:
-
-- `AZURE_KEYVAULT_ACCOUNT`: The name of your hosted Azure KeyVault account
-- `CLIENT_ID`: The client ID of an Active Directory app that has access to your KeyVault account
-- `CERTIFICATE_THUMBPRINT`: The thumbprint of the certificate associated with your Active Directory app (for which a .pfx has been uploaded to your certificate store)
-- `REFRESH_CREDENTIALS_INTERVAL` (Optional): The frequency, in milliseconds, to re-retrieve credentials from Key Vault (defaults to one day, currently only storage keys are supported)
+The complete sample is [`api/.env.example`](./.env.example). Keep production secrets in root-owned environment files, not in the repository or Docker image.
