@@ -1137,7 +1137,7 @@ export function createCommand(): cli.ICommand {
         const loginCommand = <cli.ILoginCommand>cmd;
 
         loginCommand.serverUrl = getServerUrl(arg1);
-        loginCommand.accessKey = (argv["accessKey"] as any) || process.env["CODE_PUSH_ACCESS_KEY"];
+        loginCommand.accessKey = argv["accessKey"] as any;
         break;
 
       case "logout":
