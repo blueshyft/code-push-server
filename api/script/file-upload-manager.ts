@@ -4,47 +4,30 @@
 import * as express from "express";
 import multer = require("multer");
 
-const UPLOAD_SIZE_LIMIT_MB: number = parseInt(process.env.UPLOAD_SIZE_LIMIT_MB) || 200;
+const UPLOAD_SIZE_LIMIT_MB = parseInt(process.env.UPLOAD_SIZE_LIMIT_MB, 10) || 200;
+const uploadPackage = multer({
+  dest: require("os").tmpdir(),
+  limits: {
+    fileSize: UPLOAD_SIZE_LIMIT_MB * 1048576,
+    files: 1,
+    fields: 1,
+    fieldSize: 64 * 1024,
+    fieldNameSize: 64,
+    parts: 3,
+  },
+}).single("package");
 
-function getAttachUploadFileFunction(maxFileSizeMb: number): express.RequestHandler {
-  return multer({
-    storage: multer.memoryStorage(),
-    limits: {
-      fileSize: maxFileSizeMb * 1048576,
-    },
-  }).any();
-}
-
-export function fileUploadMiddleware(req: express.Request, res: express.Response, next: express.NextFunction): void {
-  const maxFileSizeMb = UPLOAD_SIZE_LIMIT_MB;
-  const attachUploadFile: express.RequestHandler = getAttachUploadFileFunction(maxFileSizeMb);
-
-  attachUploadFile(req, res, (err: any): void => {
-    if (err) {
+export const fileUploadMiddleware: express.RequestHandler = (req, res, next) => {
+  uploadPackage(req, res, (err: any): void => {
+    if (err instanceof multer.MulterError) {
       if (err.code === "LIMIT_FILE_SIZE") {
-        res.status(413).send(`The uploaded file is larger than the size limit of ${maxFileSizeMb} megabytes.`);
+        res.status(413).send(`The uploaded file is larger than the size limit of ${UPLOAD_SIZE_LIMIT_MB} megabytes.`);
       } else {
-        next(err);
+        res.status(400).send("Invalid release upload.");
       }
-    } else {
-      next();
+      return;
     }
+
+    next(err);
   });
-}
-
-export function getFileWithField(req: Express.Request, field: string): Express.Multer.File {
-  for (const i in req.files) {
-    if (req.files[i].fieldname === field) {
-      return req.files[i];
-    }
-  }
-
-  return null;
-}
-
-export function createTempFileFromBuffer(buffer: Buffer): string {
-  const tmpPath = require("os").tmpdir();
-  const tmpFilePath = require("path").join(tmpPath, "tempfile");
-  require("fs").writeFileSync(tmpFilePath, buffer);
-  return tmpFilePath;
-}
+};

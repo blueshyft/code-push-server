@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 import * as api from "./api";
-import { fileUploadMiddleware } from "./file-upload-manager";
 import { RedisManager } from "./redis-manager";
 import { Storage } from "./storage/storage";
 import { Response } from "express";
@@ -74,10 +73,10 @@ export function start(done: (err?: any, server?: express.Express, storage?: Stor
         next();
       });
 
-      if (process.env.LOGGING) {
+      if (process.env.LOGGING === "true") {
         router.use((req: express.Request, res: express.Response, next: (err?: any) => void): any => {
           console.log(); // Newline to mark new request
-          console.log(`[REST] Received ${req.method} request at ${req.originalUrl}`);
+          console.log(`[REST] Received ${req.method} request at ${req.path}`);
           next();
         });
       }
@@ -141,7 +140,7 @@ export function start(done: (err?: any, server?: express.Express, storage?: Stor
         } else {
           router.use(auth.router());
         }
-        router.use(auth.authenticate, fileUploadMiddleware, api.management({ storage: storage, redisManager: redisManager }));
+        router.use(auth.authenticate, api.management({ storage: storage, redisManager: redisManager }));
       } else {
         router.use(auth.legacyRouter());
       }

@@ -15,8 +15,6 @@ import { UpdateCheckCacheResponse, UpdateCheckRequest, UpdateCheckResponse } fro
 import * as validationUtils from "../utils/validation";
 
 import * as q from "q";
-import * as queryString from "querystring";
-import * as URL from "url";
 import Promise = q.Promise;
 
 const METRICS_BREAKING_VERSION = "1.5.2-beta";
@@ -26,30 +24,34 @@ export interface AcquisitionConfig {
   redisManager: redis.RedisManager;
 }
 
-function getUrlKey(originalUrl: string): string {
-  const obj: any = URL.parse(originalUrl, /*parseQueryString*/ true);
-  delete obj.query.clientUniqueId;
-  return obj.pathname + "?" + queryString.stringify(obj.query);
+function queryString(value: unknown, maxLength: number): string {
+  return typeof value === "string" && value.length <= maxLength ? value : "";
+}
+
+function getUpdateRequest(req: express.Request): UpdateCheckRequest {
+  return {
+    deploymentKey: queryString(req.query.deploymentKey || req.query.deployment_key, 100),
+    appVersion: queryString(req.query.appVersion || req.query.app_version, 256),
+    packageHash: queryString(req.query.packageHash || req.query.package_hash, 128),
+    isCompanion: queryString(req.query.isCompanion || req.query.is_companion, 5).toLowerCase() === "true",
+    label: queryString(req.query.label, 32),
+  };
+}
+
+function isMetricVersion(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 64 &&
+    !value.includes(":") && (Boolean(semver.valid(value)) || /^\d+(?:\.\d+)?$/.test(value));
+}
+
+function isMetricLabel(value: unknown): value is string {
+  return typeof value === "string" && /^v[1-9]\d{0,14}$/.test(value);
 }
 
 function createResponseUsingStorage(
-  req: express.Request,
   res: express.Response,
-  storage: storageTypes.Storage
+  storage: storageTypes.Storage,
+  updateRequest: UpdateCheckRequest
 ): Promise<redis.CacheableResponse> {
-  const deploymentKey: string = String(req.query.deploymentKey || req.query.deployment_key);
-  const appVersion: string = String(req.query.appVersion || req.query.app_version);
-  const packageHash: string = String(req.query.packageHash || req.query.package_hash);
-  const isCompanion: string = String(req.query.isCompanion || req.query.is_companion);
-
-  const updateRequest: UpdateCheckRequest = {
-    deploymentKey: deploymentKey,
-    appVersion: appVersion,
-    packageHash: packageHash,
-    isCompanion: isCompanion && isCompanion.toLowerCase() === "true",
-    label: String(req.query.label),
-  };
-
   let originalAppVersion: string;
 
   // Make an exception to allow plain integer numbers e.g. "1", "2" etc.
@@ -141,10 +143,10 @@ export function getAcquisitionRouter(config: AcquisitionConfig): express.Router 
 
   const updateCheck = function (newApi: boolean) {
     return function (req: express.Request, res: express.Response, next: (err?: any) => void) {
-      const deploymentKey: string = String(req.query.deploymentKey || req.query.deployment_key);
-      const key: string = redis.Utilities.getDeploymentKeyHash(deploymentKey);
-      const clientUniqueId: string = String(req.query.clientUniqueId || req.query.client_unique_id);
-      const url: string = getUrlKey(req.originalUrl);
+      const updateRequest = getUpdateRequest(req);
+      const key = redis.Utilities.getDeploymentKeyHash(updateRequest.deploymentKey);
+      const clientUniqueId = queryString(req.query.clientUniqueId || req.query.client_unique_id, 128);
+      const url = JSON.stringify([updateRequest.appVersion, updateRequest.packageHash, updateRequest.isCompanion, updateRequest.label]);
       let fromCache: boolean = true;
       let redisError: Error;
 
@@ -157,7 +159,7 @@ export function getAcquisitionRouter(config: AcquisitionConfig): express.Router 
         })
         .then((cachedResponse: redis.CacheableResponse) => {
           fromCache = !!cachedResponse;
-          return cachedResponse || createResponseUsingStorage(req, res, storage);
+          return cachedResponse || createResponseUsingStorage(res, storage, updateRequest);
         })
         .then((response: redis.CacheableResponse) => {
           if (!response) {
@@ -201,92 +203,92 @@ export function getAcquisitionRouter(config: AcquisitionConfig): express.Router 
     };
   };
 
-  const reportStatusDeploy = function (req: express.Request, res: express.Response, next: (err?: any) => void) {
-    const deploymentKey = req.body.deploymentKey || req.body.deployment_key;
-    const appVersion = req.body.appVersion || req.body.app_version;
-    const previousDeploymentKey = req.body.previousDeploymentKey || req.body.previous_deployment_key || deploymentKey;
-    const previousLabelOrAppVersion = req.body.previousLabelOrAppVersion || req.body.previous_label_or_app_version;
-    const clientUniqueId = req.body.clientUniqueId || req.body.client_unique_id;
-
-    if (!deploymentKey || !appVersion) {
-      return errorUtils.sendMalformedRequestError(res, "A deploy status report must contain a valid appVersion and deploymentKey.");
-    } else if (req.body.label) {
-      if (!req.body.status) {
-        return errorUtils.sendMalformedRequestError(res, "A deploy status report for a labelled package must contain a valid status.");
-      } else if (!redis.Utilities.isValidDeploymentStatus(req.body.status)) {
-        return errorUtils.sendMalformedRequestError(res, "Invalid status: " + req.body.status);
+  function knownMetricTarget(deploymentKey: string, label?: string): Promise<void> {
+    if (!label) return storage.getDeploymentInfo(deploymentKey).then(() => {});
+    return storage.getPackageHistoryFromDeploymentKey(deploymentKey).then((history) => {
+      if (!history.some((release) => release.label === label)) {
+        throw errorUtils.restError(errorUtils.ErrorCode.NotFound, "Unknown release label");
       }
+    });
+  }
+
+  const reportStatusDeploy: express.RequestHandler = (req, res, next) => {
+    const body = req.body || {};
+    const deploymentKey = body.deploymentKey ?? body.deployment_key;
+    const appVersion = body.appVersion ?? body.app_version;
+    const label = body.label == null || body.label === "" ? undefined : body.label;
+    const status = body.status;
+    const previousDeploymentKey = body.previousDeploymentKey ?? body.previous_deployment_key ?? deploymentKey;
+    const previousLabel = body.previousLabelOrAppVersion ?? body.previous_label_or_app_version;
+    const clientUniqueId = queryString(body.clientUniqueId ?? body.client_unique_id, 128);
+
+    const sdkVersion = restHeaders.getSdkVersion(req);
+    const modernSdk = semver.valid(sdkVersion) && semver.gte(sdkVersion, METRICS_BREAKING_VERSION);
+    if (
+      !validationUtils.isValidKeyField(deploymentKey) || !isMetricVersion(appVersion) ||
+      (label !== undefined && (!isMetricLabel(label) || !redis.Utilities.isValidDeploymentStatus(status))) ||
+      (!modernSdk && !clientUniqueId)
+    ) {
+      return errorUtils.sendMalformedRequestError(res, "A valid deployment key, app version and release status are required.");
     }
 
-    const sdkVersion: string = restHeaders.getSdkVersion(req);
-    if (semver.valid(sdkVersion) && semver.gte(sdkVersion, METRICS_BREAKING_VERSION)) {
-      // If previousDeploymentKey not provided, assume it is the same deployment key.
-      let redisUpdatePromise: q.Promise<void>;
+    knownMetricTarget(deploymentKey, label)
+      .then((): Promise<void> => {
+        if (modernSdk && label && status === redis.DEPLOYMENT_FAILED) {
+          return redisManager.incrementLabelStatusCount(deploymentKey, label, status);
+        }
 
-      if (req.body.label && req.body.status === redis.DEPLOYMENT_FAILED) {
-        redisUpdatePromise = redisManager.incrementLabelStatusCount(deploymentKey, req.body.label, req.body.status);
-      } else {
-        const labelOrAppVersion: string = req.body.label || appVersion;
-        redisUpdatePromise = redisManager.recordUpdate(
-          deploymentKey,
-          labelOrAppVersion,
-          previousDeploymentKey,
-          previousLabelOrAppVersion
-        );
-      }
+        if (modernSdk) {
+          const recordUpdate = (previousIsKnown: boolean) => redisManager.recordUpdate(
+            deploymentKey, label || appVersion, previousIsKnown ? previousDeploymentKey : undefined,
+            previousIsKnown ? previousLabel : undefined
+          );
+          const previous = validationUtils.isValidKeyField(previousDeploymentKey) &&
+            (isMetricLabel(previousLabel) || isMetricVersion(previousLabel))
+            ? knownMetricTarget(previousDeploymentKey, isMetricLabel(previousLabel) ? previousLabel : undefined)
+              .then(() => true, (err: storageTypes.StorageError | errorUtils.RestError) => {
+                if (err.code === storageTypes.ErrorCode.NotFound || err.code === errorUtils.ErrorCode.NotFound) return false;
+                throw err;
+              })
+            : q(false);
 
-      redisUpdatePromise
-        .then(() => {
-          res.sendStatus(200);
-          if (clientUniqueId) {
-            redisManager.removeDeploymentKeyClientActiveLabel(previousDeploymentKey, clientUniqueId);
-          }
-        })
-        .catch((error: any) => errorUtils.sendUnknownError(res, error, next))
-        .done();
-    } else {
-      if (!clientUniqueId) {
-        return errorUtils.sendMalformedRequestError(
-          res,
-          "A deploy status report must contain a valid appVersion, clientUniqueId and deploymentKey."
-        );
-      }
+          return previous.then(recordUpdate).then(() => {
+            if (clientUniqueId && validationUtils.isValidKeyField(previousDeploymentKey)) {
+              return redisManager.removeDeploymentKeyClientActiveLabel(previousDeploymentKey, clientUniqueId);
+            }
+          });
+        }
 
-      return redisManager
-        .getCurrentActiveLabel(deploymentKey, clientUniqueId)
-        .then((currentVersionLabel: string) => {
-          if (req.body.label && req.body.label !== currentVersionLabel) {
-            return redisManager.incrementLabelStatusCount(deploymentKey, req.body.label, req.body.status).then(() => {
-              if (req.body.status === redis.DEPLOYMENT_SUCCEEDED) {
-                return redisManager.updateActiveAppForClient(deploymentKey, clientUniqueId, req.body.label, currentVersionLabel);
+        return redisManager.getCurrentActiveLabel(deploymentKey, clientUniqueId).then((currentVersionLabel) => {
+          if (label && label !== currentVersionLabel) {
+            return redisManager.incrementLabelStatusCount(deploymentKey, label, status).then(() => {
+              if (status === redis.DEPLOYMENT_SUCCEEDED) {
+                return redisManager.updateActiveAppForClient(deploymentKey, clientUniqueId, label, currentVersionLabel);
               }
             });
-          } else if (!req.body.label && appVersion !== currentVersionLabel) {
+          }
+          if (!label && appVersion !== currentVersionLabel) {
             return redisManager.updateActiveAppForClient(deploymentKey, clientUniqueId, appVersion, appVersion);
           }
-        })
-        .then(() => {
-          res.sendStatus(200);
-        })
-        .catch((error: any) => errorUtils.sendUnknownError(res, error, next))
-        .done();
-    }
+        });
+      })
+      .then(() => res.sendStatus(200))
+      .catch((err: storageTypes.StorageError) => errorUtils.restErrorHandler(res, err, next))
+      .done();
   };
 
-  const reportStatusDownload = function (req: express.Request, res: express.Response, next: (err?: any) => void) {
-    const deploymentKey = req.body.deploymentKey || req.body.deployment_key;
-    if (!req.body || !deploymentKey || !req.body.label) {
-      return errorUtils.sendMalformedRequestError(
-        res,
-        "A download status report must contain a valid deploymentKey and package label."
-      );
+  const reportStatusDownload: express.RequestHandler = (req, res, next) => {
+    const body = req.body || {};
+    const deploymentKey = body.deploymentKey ?? body.deployment_key;
+    const label = body.label;
+    if (!validationUtils.isValidKeyField(deploymentKey) || !isMetricLabel(label)) {
+      return errorUtils.sendMalformedRequestError(res, "A valid deployment key and release label are required.");
     }
-    return redisManager
-      .incrementLabelStatusCount(deploymentKey, req.body.label, redis.DOWNLOADED)
-      .then(() => {
-        res.sendStatus(200);
-      })
-      .catch((error: any) => errorUtils.sendUnknownError(res, error, next))
+
+    knownMetricTarget(deploymentKey, label)
+      .then(() => redisManager.incrementLabelStatusCount(deploymentKey, label, redis.DOWNLOADED))
+      .then(() => res.sendStatus(200))
+      .catch((err: storageTypes.StorageError) => errorUtils.restErrorHandler(res, err, next))
       .done();
   };
 

@@ -12,8 +12,12 @@ SupplementaryGroups=codepush-dashboard
 WorkingDirectory=/opt/blueshyft/code-push-server/api
 EnvironmentFile=/etc/codepush/api.env
 EnvironmentFile=/etc/codepush/redis.env
+EnvironmentFile=/etc/codepush/oauth-session.env
 Environment=NODE_ENV=production
+Environment=API_HOST=127.0.0.1
 Environment=API_PORT=3000
+Environment=GOOGLE_MANAGEMENT_MEMBERSHIP_REQUIRED=true
+Environment=DASHBOARD_ACCOUNT_EMAIL=codepush-dashboard@blueshyft.com.au
 Environment=TRUST_PROXY=loopback
 Environment=PATH=/opt/node-v24.22.1/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/env node /opt/blueshyft/code-push-server/api/bin/script/server.js

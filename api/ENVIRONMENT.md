@@ -32,3 +32,10 @@ In production on EC2, the AWS SDK uses the instance profile attached to `general
 - `DISABLE_ACQUISITION`, `DISABLE_MANAGEMENT`, `ENABLE_ACCOUNT_REGISTRATION`, `UPLOAD_SIZE_LIMIT_MB`, and `ENABLE_PACKAGE_DIFFING`: adjust API behavior.
 
 The complete sample is [`api/.env.example`](./.env.example). Keep production secrets in root-owned environment files, not in the repository or Docker image.
+
+
+## AWS security settings
+
+- `API_HOST=127.0.0.1` and `TRUST_PROXY=loopback` limit the production API listener and its proxy trust boundary. The systemd unit supplies both.
+- `GOOGLE_MANAGEMENT_MEMBERSHIP_REQUIRED=true` applies the Google release group to existing individual bearer keys on every management request, subject to the short directory cache. `DASHBOARD_ACCOUNT_EMAIL` identifies the one restricted service account. Supply a root-only `OAUTH_SESSION_SIGNING_KEY` with at least 32 characters when managed authentication is enabled.
+- `CODEPUSH_PACKAGE_PUBLIC_KEY_FILE` is an optional RSA public PEM. With the file configured, signed uploads are verified. Set `REQUIRE_SIGNED_CODEPUSH_RELEASES=true` after staging a compatible signed release and rollback history. See the [AWS release runbook](../deploy/README.md) for rollout order.

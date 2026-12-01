@@ -28,6 +28,7 @@ export interface AuthenticationConfig {
   storage: storage.Storage;
 }
 
+const OAUTH_SESSION_MAX_AGE = 10 * 60 * 1000;
 const DEFAULT_SESSION_EXPIRY = 1000 * 60 * 60 * 24 * 60; // 60 days
 
 const limiter = rateLimit({
@@ -51,6 +52,8 @@ export class PassportAuthentication {
   private _cookieSessionMiddleware: RequestHandler;
   private _serverUrl: string;
   private _storageInstance: storage.Storage;
+  private readonly _requireManagementMembership = process.env.GOOGLE_MANAGEMENT_MEMBERSHIP_REQUIRED === "true";
+  private readonly _dashboardAccountEmail = process.env.DASHBOARD_ACCOUNT_EMAIL?.trim().toLowerCase();
   private _googleDirectory: any;
   private _googleAllowedGroupEmail?: string;
   private _googleGroupMembershipCache = new Map<string, { isMember: boolean; expiresAt: number }>();
@@ -58,34 +61,51 @@ export class PassportAuthentication {
   constructor(config: AuthenticationConfig) {
     this._serverUrl = process.env["CODE_PUSH_SERVER_URL"];
 
-    // This session is neither encrypted nor signed beyond what is provided by SSL
-    // By default, the 'secure' flag will be set if the node process is using SSL
+    const sessionKey = process.env.OAUTH_SESSION_SIGNING_KEY;
+    if (this._requireManagementMembership && (!sessionKey || sessionKey.length < 32 || !this._dashboardAccountEmail)) {
+      throw new Error("Managed Google authentication requires a session signing key and dashboard account email");
+    }
     this._cookieSessionMiddleware = cookieSession({
-      httpOnly: true,
-      ttl: 3600000, // One hour in milliseconds
       name: "oauth.session",
       path: "/",
-      signed: false,
+      keys: sessionKey ? [sessionKey] : undefined,
+      signed: Boolean(sessionKey),
+      secure: this._serverUrl && new URL(this._serverUrl).protocol === "https:" ? true : undefined,
+      httpOnly: true,
+      sameSite: "lax",
+      maxAge: OAUTH_SESSION_MAX_AGE,
       overwrite: true,
     });
     this._storageInstance = config.storage;
 
     passport.use(
-      new passportBearer.Strategy((accessKey: string, done: (error: any, user?: any) => void) => {
-        if (!validationUtils.isValidKeyField(accessKey)) {
+      new passportBearer.Strategy({ passReqToCallback: true }, (req: Request, accessKey: string, done: (error: any, user?: any) => void) => {
+        if (
+          !validationUtils.isValidKeyField(accessKey) ||
+          (this._requireManagementMembership && !/^Bearer [a-zA-Z0-9_-]+$/i.test(req.get("Authorization") || ""))
+        ) {
           done(/*err*/ null, /*user*/ false);
           return;
         }
 
         this._storageInstance
           .getAccountIdFromAccessKey(accessKey)
-          .then((accountId: string) => {
-            done(/*err*/ null, { id: accountId });
-          })
+          .then((accountId: string) => this.getManagementUser(accountId))
+          .then((user) => done(null, user))
           .catch((error: storage.StorageError): void => PassportAuthentication.storageErrorHandler(error, done))
           .done();
       })
     );
+  }
+
+  private async getManagementUser(accountId: string): globalThis.Promise<{ id: string; dashboard?: boolean } | false> {
+    if (!this._requireManagementMembership) return { id: accountId };
+
+    const account = await this._storageInstance.getAccount(accountId);
+    if (account.email.trim().toLowerCase() === this._dashboardAccountEmail) {
+      return { id: accountId, dashboard: true };
+    }
+    return account.googleId && await this.isGoogleGroupMember(account.email) ? { id: accountId } : false;
   }
 
   public authenticate(req: Request, res: Response, next: (err?: Error) => void): void {
@@ -146,6 +166,11 @@ export class PassportAuthentication {
 
     router.use(passport.initialize());
 
+    // The AWS service uses a single provider. An additional provider must not bypass Workspace offboarding.
+    if (this._requireManagementMembership) {
+      router.all(["/auth/link", "/auth/link/*"], (_req, res) => res.sendStatus(403));
+    }
+
     router.get("/authenticated", limiter, this.authenticate, (req: Request, res: Response): any => {
       res.send({ authenticated: true });
     });
@@ -165,6 +190,9 @@ export class PassportAuthentication {
     const googleClientSecret: string = process.env["GOOGLE_CLIENT_SECRET"];
     const isGoogleAuthenticationEnabled: boolean = !!this._serverUrl && !!googleClientId && !!googleClientSecret;
 
+    if (this._requireManagementMembership && !isGoogleAuthenticationEnabled) {
+      throw new Error("Google OAuth must be configured for management membership enforcement");
+    }
     if (isGoogleAuthenticationEnabled) {
       const serviceAccountFile = process.env["GOOGLE_DIRECTORY_SERVICE_ACCOUNT_FILE"];
       const directorySubject = process.env["GOOGLE_DIRECTORY_SUBJECT"];
@@ -408,6 +436,13 @@ export class PassportAuthentication {
 
         const allowedEmailDomains: string[] = process.env["ALLOWED_EMAIL_DOMAINS"] ? process.env["ALLOWED_EMAIL_DOMAINS"].split(",") : [];
         const normalizedEmail = emailAddress.toLowerCase();
+        if (
+          this._requireManagementMembership &&
+          (providerName !== PassportAuthentication.GOOGLE_PROVIDER_NAME || normalizedEmail === this._dashboardAccountEmail)
+        ) {
+          restErrorUtils.sendForbiddenPage(res, "This account cannot sign in through the CLI.");
+          return;
+        }
         if (allowedEmailDomains.length > 0 && !allowedEmailDomains.some((domain: string) => {
           const normalizedDomain = domain.trim().toLowerCase().replace(/^@/, "");
           return normalizedDomain.length > 0 && normalizedEmail.endsWith(`@${normalizedDomain}`);
@@ -432,6 +467,7 @@ export class PassportAuthentication {
           return this._storageInstance.addAccessKey(accountId, accessKey).then((accessKeyId: string): void => {
             const key: string = accessKey.name;
             req.session["accessKey"] = key;
+            req.session["accessKeyIssuedAt"] = now;
             req.session["isNewAccount"] = action === "register";
 
             var baseUrl: string = `${process.env['BASE_URL']}/`
@@ -525,11 +561,15 @@ export class PassportAuthentication {
     );
 
     router.get("/accesskey", limiter, this._cookieSessionMiddleware, (req: Request, res: Response): any => {
-      const accessKey: string = req.session["accessKey"];
+      const issuedAt = req.session["accessKeyIssuedAt"];
+      const accessKey: string = typeof issuedAt === "number" && Date.now() - issuedAt < OAUTH_SESSION_MAX_AGE
+        ? req.session["accessKey"]
+        : undefined;
       const isNewAccount: boolean = req.session["isNewAccount"];
 
       req.session = null;
 
+      res.set("Cache-Control", "no-store");
       res.render("accesskey", { accessKey: accessKey, isNewAccount: isNewAccount });
     });
   }

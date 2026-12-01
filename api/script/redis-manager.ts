@@ -56,27 +56,54 @@ export module Utilities {
   }
 }
 
+// Admission and the write happen atomically, even when reports arrive concurrently.
+const WRITE_CACHE_FIELD = `
+  if redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1 or redis.call('HLEN', KEYS[1]) < tonumber(ARGV[1]) then
+    redis.call('HSET', KEYS[1], ARGV[3], ARGV[4])
+    if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
+  end
+`;
+
+const INCREMENT_METRIC_FIELDS = `
+  for i = 3, #ARGV, 2 do
+    if redis.call('HEXISTS', KEYS[1], ARGV[i]) == 1 or redis.call('HLEN', KEYS[1]) < tonumber(ARGV[1]) then
+      redis.call('HINCRBY', KEYS[1], ARGV[i], ARGV[i + 1])
+    end
+  end
+  redis.call('EXPIRE', KEYS[1], ARGV[2])
+`;
+
+const UPDATE_CLIENT_METRICS = `
+  local current = redis.call('HGET', KEYS[2], ARGV[5])
+  if not current and redis.call('HLEN', KEYS[2]) >= tonumber(ARGV[3]) then return end
+  redis.call('HSET', KEYS[2], ARGV[5], ARGV[4])
+  redis.call('EXPIRE', KEYS[2], ARGV[2])
+  local function record(field, amount)
+    if redis.call('HEXISTS', KEYS[1], field) == 1 or redis.call('HLEN', KEYS[1]) < tonumber(ARGV[1]) then
+      redis.call('HINCRBY', KEYS[1], field, amount)
+    end
+  end
+  local previous = current or ARGV[6]
+  if ARGV[4] ~= previous then
+    record(ARGV[4] .. ':Active', 1)
+    if previous ~= '' then record(previous .. ':Active', -1) end
+  end
+  redis.call('EXPIRE', KEYS[1], ARGV[2])
+`;
+
 class PromisifiedRedisClient {
   // An incomplete set of promisified versions of the original redis methods
   public del: (...key: string[]) => Promise<number> = null;
-  public execBatch: (redisBatchClient: any) => Promise<any[]> = null;
-  public exists: (...key: string[]) => Promise<number> = null;
-  public expire: (key: string, seconds: number) => Promise<number> = null;
+  public eval: (script: string, keyCount: number, ...args: Array<string | number>) => Promise<unknown> = null;
   public hdel: (key: string, field: string) => Promise<number> = null;
   public hget: (key: string, field: string) => Promise<string> = null;
   public hgetall: (key: string) => Promise<any> = null;
-  public hincrby: (key: string, field: string, value: number) => Promise<number> = null;
-  public hset: (key: string, field: string, value: string) => Promise<number> = null;
   public ping: (payload?: any) => Promise<any> = null;
   public quit: () => Promise<void> = null;
   public select: (databaseNumber: number) => Promise<void> = null;
   public set: (key: string, value: string) => Promise<void> = null;
 
   constructor(redisClient: redis.RedisClient) {
-    this.execBatch = (redisBatchClient: any) => {
-      return q.ninvoke<any[]>(redisBatchClient, "exec");
-    };
-
     for (const functionName in this) {
       if (this.hasOwnProperty(functionName) && (<any>this)[functionName] === null) {
         const originalFunction = (<any>redisClient)[functionName];
@@ -90,6 +117,10 @@ class PromisifiedRedisClient {
 export class RedisManager {
   private static DEFAULT_EXPIRY: number = 3600; // one hour, specified in seconds
   private static METRICS_DB: number = 1;
+  private static MAX_CACHED_RESPONSES = 256;
+  private static MAX_METRIC_FIELDS = 4096;
+  private static MAX_TRACKED_CLIENTS = 16384;
+  private static METRICS_EXPIRY = 90 * 24 * 60 * 60;
 
   private _opsClient: redis.RedisClient;
   private _promisifiedOpsClient: PromisifiedRedisClient;
@@ -177,34 +208,23 @@ export class RedisManager {
       return q<void>(null);
     }
 
-    // Store response in cache with a timed expiry
-    const serializedResponse: string = JSON.stringify(response);
-    let isNewKey: boolean;
-    return this._promisifiedOpsClient
-      .exists(expiryKey)
-      .then((isExisting: number) => {
-        isNewKey = !isExisting;
-        return this._promisifiedOpsClient.hset(expiryKey, url, serializedResponse);
-      })
-      .then(() => {
-        if (isNewKey) {
-          return this._promisifiedOpsClient.expire(expiryKey, RedisManager.DEFAULT_EXPIRY);
-        }
-      })
-      .then(() => {});
+    return this._promisifiedOpsClient.eval(
+      WRITE_CACHE_FIELD, 1, expiryKey, RedisManager.MAX_CACHED_RESPONSES,
+      RedisManager.DEFAULT_EXPIRY, url, JSON.stringify(response)
+    ).then(() => {});
   }
 
-  // Atomically increments the status field for the deployment by 1,
-  // or 1 by default. If the field does not exist, it will be created with the value of 1.
+  private incrementMetrics(deploymentKey: string, fields: Array<string | number>): Promise<void> {
+    const hash = Utilities.getDeploymentKeyLabelsHash(deploymentKey);
+    return this._setupMetricsClientPromise.then(() => this._promisifiedMetricsClient.eval(
+      INCREMENT_METRIC_FIELDS, 1, hash, RedisManager.MAX_METRIC_FIELDS,
+      RedisManager.METRICS_EXPIRY, ...fields
+    )).then(() => {});
+  }
+
   public incrementLabelStatusCount(deploymentKey: string, label: string, status: string): Promise<void> {
-    if (!this.isEnabled) {
-      return q(<void>null);
-    }
-
-    const hash: string = Utilities.getDeploymentKeyLabelsHash(deploymentKey);
-    const field: string = Utilities.getLabelStatusField(label, status);
-
-    return this._setupMetricsClientPromise.then(() => this._promisifiedMetricsClient.hincrby(hash, field, 1)).then(() => {});
+    if (!this.isEnabled) return q<void>(null);
+    return this.incrementMetrics(deploymentKey, [Utilities.getLabelStatusField(label, status), 1]);
   }
 
   public clearMetricsForDeploymentKey(deploymentKey: string): Promise<void> {
@@ -250,24 +270,14 @@ export class RedisManager {
       return q(<void>null);
     }
 
-    return this._setupMetricsClientPromise
-      .then(() => {
-        const batchClient: any = (<any>this._metricsClient).batch();
-        const currentDeploymentKeyLabelsHash: string = Utilities.getDeploymentKeyLabelsHash(currentDeploymentKey);
-        const currentLabelActiveField: string = Utilities.getLabelActiveCountField(currentLabel);
-        const currentLabelDeploymentSucceededField: string = Utilities.getLabelStatusField(currentLabel, DEPLOYMENT_SUCCEEDED);
-        batchClient.hincrby(currentDeploymentKeyLabelsHash, currentLabelActiveField, /* incrementBy */ 1);
-        batchClient.hincrby(currentDeploymentKeyLabelsHash, currentLabelDeploymentSucceededField, /* incrementBy */ 1);
-
-        if (previousDeploymentKey && previousLabel) {
-          const previousDeploymentKeyLabelsHash: string = Utilities.getDeploymentKeyLabelsHash(previousDeploymentKey);
-          const previousLabelActiveField: string = Utilities.getLabelActiveCountField(previousLabel);
-          batchClient.hincrby(previousDeploymentKeyLabelsHash, previousLabelActiveField, /* incrementBy */ -1);
-        }
-
-        return this._promisifiedMetricsClient.execBatch(batchClient);
-      })
-      .then(() => {});
+    const increments = [this.incrementMetrics(currentDeploymentKey, [
+      Utilities.getLabelActiveCountField(currentLabel), 1,
+      Utilities.getLabelStatusField(currentLabel, DEPLOYMENT_SUCCEEDED), 1,
+    ])];
+    if (previousDeploymentKey && previousLabel) {
+      increments.push(this.incrementMetrics(previousDeploymentKey, [Utilities.getLabelActiveCountField(previousLabel), -1]));
+    }
+    return q.all(increments).then(() => {});
   }
 
   public removeDeploymentKeyClientActiveLabel(deploymentKey: string, clientUniqueId: string) {
@@ -317,22 +327,10 @@ export class RedisManager {
       return q(<void>null);
     }
 
-    return this._setupMetricsClientPromise
-      .then(() => {
-        const batchClient: any = (<any>this._metricsClient).batch();
-        const deploymentKeyLabelsHash: string = Utilities.getDeploymentKeyLabelsHash(deploymentKey);
-        const deploymentKeyClientsHash: string = Utilities.getDeploymentKeyClientsHash(deploymentKey);
-        const toLabelActiveField: string = Utilities.getLabelActiveCountField(toLabel);
-
-        batchClient.hset(deploymentKeyClientsHash, clientUniqueId, toLabel);
-        batchClient.hincrby(deploymentKeyLabelsHash, toLabelActiveField, /* incrementBy */ 1);
-        if (fromLabel) {
-          const fromLabelActiveField: string = Utilities.getLabelActiveCountField(fromLabel);
-          batchClient.hincrby(deploymentKeyLabelsHash, fromLabelActiveField, /* incrementBy */ -1);
-        }
-
-        return this._promisifiedMetricsClient.execBatch(batchClient);
-      })
-      .then(() => {});
+    return this._setupMetricsClientPromise.then(() => this._promisifiedMetricsClient.eval(
+      UPDATE_CLIENT_METRICS, 2, Utilities.getDeploymentKeyLabelsHash(deploymentKey),
+      Utilities.getDeploymentKeyClientsHash(deploymentKey), RedisManager.MAX_METRIC_FIELDS,
+      RedisManager.METRICS_EXPIRY, RedisManager.MAX_TRACKED_CLIENTS, toLabel, clientUniqueId, fromLabel || ""
+    )).then(() => {});
   }
 }

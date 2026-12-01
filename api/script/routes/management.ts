@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { createTempFileFromBuffer, getFileWithField } from "../file-upload-manager";
+import { fileUploadMiddleware } from "../file-upload-manager";
 import { getIpAddress } from "../utils/rest-headers";
 import { isUnfinishedRollout } from "../utils/rollout-selector";
 import * as packageDiffing from "../utils/package-diffing";
@@ -12,6 +12,7 @@ import * as errorUtils from "../utils/rest-error-handling";
 import { Request, Response, Router } from "express";
 import * as fs from "fs";
 import * as hashUtils from "../utils/hash-utils";
+import { InvalidPackageSignatureError, PackageSignaturePolicy } from "../utils/package-signature";
 import * as q from "q";
 import * as redis from "../redis-manager";
 import * as restTypes from "../types/rest-definitions";
@@ -56,6 +57,30 @@ export function getManagementRouter(config: ManagementConfig): Router {
   const packageDiffing = new PackageDiffer(storage, parseInt(process.env.DIFF_PACKAGE_COUNT) || 5);
   const router: Router = Router();
   const nameResolver: NameResolver = new NameResolver(config.storage);
+  const signaturePolicy = new PackageSignaturePolicy();
+
+  function sendReleaseError(res: Response, error: error.CodePushError, next: (err?: Error) => void): void {
+    if (error instanceof InvalidPackageSignatureError || error instanceof hashUtils.InvalidReleaseArchiveError) {
+      errorUtils.sendMalformedRequestError(res, error.message);
+      return;
+    }
+    errorUtils.restErrorHandler(res, error, next);
+  }
+
+  // The shared dashboard credential has only the operations exposed by its UI.
+  router.use((req, res, next) => {
+    if (!req.user?.dashboard) return next();
+
+    const path = req.path;
+    const allowed =
+      (req.method === "GET" && (/^\/apps\/?$/.test(path) || /^\/apps\/[^/]+\/deployments\/?$/.test(path) ||
+        /^\/apps\/[^/]+\/deployments\/[^/]+\/(history|metrics)\/?$/.test(path))) ||
+      (req.method === "PATCH" && /^\/apps\/[^/]+\/deployments\/[^/]+\/release\/?$/.test(path)) ||
+      (req.method === "POST" && /^\/apps\/[^/]+\/deployments\/[^/]+\/rollback\/v[1-9]\d*\/?$/.test(path));
+    if (allowed) return next();
+
+    res.sendStatus(403);
+  });
 
   router.get("/account", (req: Request, res: Response, next: (err?: any) => void): any => {
     const accountId: string = req.user.id;
@@ -760,140 +785,153 @@ export function getManagementRouter(config: ManagementConfig): Router {
     max: 100, // limit each IP to 100 requests per windowMs
   });
 
-  router.post("/apps/:appName/deployments/:deploymentName/release", releaseRateLimiter, (req: Request, res: Response, next: (err?: any) => void): any => {
+  const authorizeReleaseUpload = (req: Request, res: Response, next: (err?: any) => void): void => {
+    const accountId: string = req.user.id;
+    nameResolver
+      .resolveApp(accountId, req.params.appName)
+      .then((app: storageTypes.App) => {
+        throwIfInvalidPermissions(app, storageTypes.Permissions.Collaborator);
+        res.locals.releaseAppId = app.id;
+        return nameResolver.resolveDeployment(accountId, app.id, req.params.deploymentName);
+      })
+      .then((deployment: storageTypes.Deployment) => {
+        res.locals.releaseDeploymentId = deployment.id;
+        next();
+      })
+      .catch((error: error.CodePushError) => errorUtils.restErrorHandler(res, error, next))
+      .done();
+  };
+
+  router.post("/apps/:appName/deployments/:deploymentName/release", releaseRateLimiter, authorizeReleaseUpload, fileUploadMiddleware, (req: Request, res: Response, next: (err?: any) => void): any => {
     const accountId: string = req.user.id;
     const appName: string = req.params.appName;
     const deploymentName: string = req.params.deploymentName;
-    const file: any = getFileWithField(req, "package");
+    const file = req.file;
 
-    if (!file || !file.buffer) {
+    if (!file) {
       errorUtils.sendMalformedRequestError(res, "A deployment package must include a file.");
       return;
     }
 
-    const filePath: string = createTempFileFromBuffer(file.buffer);
+    const filePath = file.path;
     const restPackage: restTypes.Package = tryJSON(req.body.packageInfo) || {};
-    const validationErrors: validationUtils.ValidationError[] = validationUtils.validatePackageInfo(
-      restPackage,
-      /*allOptional*/ false
-    );
-    if (validationErrors.length) {
-      errorUtils.sendMalformedRequestError(res, JSON.stringify(validationErrors));
+    const validationErrors = validationUtils.validatePackageInfo(restPackage, /*allOptional*/ false);
+    if (validationErrors.length || req.aborted || res.headersSent) {
+      fs.promises.unlink(filePath)
+        .catch((err: NodeJS.ErrnoException) => errorUtils.sendUnknownError(res, err, next));
+      if (!req.aborted && !res.headersSent) errorUtils.sendMalformedRequestError(res, JSON.stringify(validationErrors));
       return;
     }
 
-    fs.stat(filePath, (err: NodeJS.ErrnoException, stats: fs.Stats): void => {
-      if (err) {
-        errorUtils.sendUnknownError(res, err, next);
-        return;
-      }
+    // These variables are for hoisting promise results and flattening the following promise chain.
+    let appId: string;
+    let deploymentToReleaseTo: storageTypes.Deployment;
+    let storagePackage: storageTypes.Package;
+    let previousPackage: storageTypes.Package;
+    let newManifest: PackageManifest;
+    let signatureKeyFingerprint: string;
 
-      // These variables are for hoisting promise results and flattening the following promise chain.
-      let appId: string;
-      let deploymentToReleaseTo: storageTypes.Deployment;
-      let storagePackage: storageTypes.Package;
-      let lastPackageHashWithSameAppVersion: string;
-      let newManifest: PackageManifest;
+    nameResolver
+      .resolveApp(accountId, appName)
+      .then((app: storageTypes.App) => {
+        if (app.id !== res.locals.releaseAppId) {
+          throw errorUtils.restError(errorUtils.ErrorCode.Conflict, "The release target changed during the upload.");
+        }
+        appId = app.id;
+        throwIfInvalidPermissions(app, storageTypes.Permissions.Collaborator);
+        return nameResolver.resolveDeployment(accountId, appId, deploymentName);
+      })
+      .then((deployment: storageTypes.Deployment) => {
+        if (deployment.id !== res.locals.releaseDeploymentId) {
+          throw errorUtils.restError(errorUtils.ErrorCode.Conflict, "The release target changed during the upload.");
+        }
+        deploymentToReleaseTo = deployment;
+        const existingPackage: storageTypes.Package = deployment.package;
+        if (existingPackage && isUnfinishedRollout(existingPackage.rollout) && !existingPackage.isDisabled) {
+          throw errorUtils.restError(
+            errorUtils.ErrorCode.Conflict,
+            "Please update the previous release to 100% rollout before releasing a new package."
+          );
+        }
 
-      nameResolver
-        .resolveApp(accountId, appName)
-        .then((app: storageTypes.App) => {
-          appId = app.id;
-          throwIfInvalidPermissions(app, storageTypes.Permissions.Collaborator);
-          return nameResolver.resolveDeployment(accountId, appId, deploymentName);
-        })
-        .then((deployment: storageTypes.Deployment) => {
-          deploymentToReleaseTo = deployment;
-          const existingPackage: storageTypes.Package = deployment.package;
-          if (existingPackage && isUnfinishedRollout(existingPackage.rollout) && !existingPackage.isDisabled) {
-            throw errorUtils.restError(
-              errorUtils.ErrorCode.Conflict,
-              "Please update the previous release to 100% rollout before releasing a new package."
-            );
-          }
+        return storage.getPackageHistory(accountId, appId, deploymentToReleaseTo.id);
+      })
+      .then((history: storageTypes.Package[]) => {
+        previousPackage = getLastPackageWithSameAppVersion(history, restPackage.appVersion);
+        return hashUtils.generatePackageManifestFromZip(filePath, signaturePolicy.checksSignatures);
+      })
+      .then((manifest?: PackageManifest) => {
+        if (manifest) {
+          newManifest = manifest;
+          // If update is a zip, generate a packageHash using the manifest, since
+          // that more accurately represents the contents of each file in the zip.
+          return newManifest.computePackageHash();
+        } else {
+          // Update is not a zip (flat file), generate the packageHash over the
+          // entire file contents.
+          return hashUtils.hashFile(filePath);
+        }
+      })
+      .then((packageHash: string) => {
+        signatureKeyFingerprint = signaturePolicy.verifyUpload(newManifest?.releaseSignature, packageHash);
+        restPackage.packageHash = packageHash;
+        if (isDuplicatePackage(previousPackage, packageHash, signatureKeyFingerprint)) {
+          throw errorUtils.restError(
+            errorUtils.ErrorCode.Conflict,
+            "The uploaded package was not released because it is identical to the contents of the specified deployment's current release."
+          );
+        }
 
-          return storage.getPackageHistory(accountId, appId, deploymentToReleaseTo.id);
-        })
-        .then((history: storageTypes.Package[]) => {
-          lastPackageHashWithSameAppVersion = getLastPackageHashWithSameAppVersion(history, restPackage.appVersion);
-          return hashUtils.generatePackageManifestFromZip(filePath);
-        })
-        .then((manifest?: PackageManifest) => {
-          if (manifest) {
-            newManifest = manifest;
-            // If update is a zip, generate a packageHash using the manifest, since
-            // that more accurately represents the contents of each file in the zip.
-            return newManifest.computePackageHash();
-          } else {
-            // Update is not a zip (flat file), generate the packageHash over the
-            // entire file contents.
-            return hashUtils.hashFile(filePath);
-          }
-        })
-        .then((packageHash: string) => {
-          restPackage.packageHash = packageHash;
-          if (restPackage.packageHash === lastPackageHashWithSameAppVersion) {
-            throw errorUtils.restError(
-              errorUtils.ErrorCode.Conflict,
-              "The uploaded package was not released because it is identical to the contents of the specified deployment's current release."
-            );
-          }
+        return storage.addBlob(security.generateSecureKey(accountId), fs.createReadStream(filePath), file.size);
+      })
+      .then((blobId: string) => storage.getBlobUrl(blobId))
+      .then((blobUrl: string) => {
+        restPackage.blobUrl = blobUrl;
+        restPackage.size = file.size;
 
-          return storage.addBlob(security.generateSecureKey(accountId), fs.createReadStream(filePath), stats.size);
-        })
-        .then((blobId: string) => storage.getBlobUrl(blobId))
-        .then((blobUrl: string) => {
-          restPackage.blobUrl = blobUrl;
-          restPackage.size = stats.size;
+        // If newManifest is null/undefined, then the package is not a valid ZIP file.
+        if (newManifest) {
+          const json: string = newManifest.serialize();
+          const readStream: stream.Readable = streamifier.createReadStream(json);
 
-          // If newManifest is null/undefined, then the package is not a valid ZIP file.
-          if (newManifest) {
-            const json: string = newManifest.serialize();
-            const readStream: stream.Readable = streamifier.createReadStream(json);
+          return storage.addBlob(security.generateSecureKey(accountId), readStream, json.length);
+        }
 
-            return storage.addBlob(security.generateSecureKey(accountId), readStream, json.length);
-          }
+        return q(<string>null);
+      })
+      .then((blobId?: string) => {
+        if (blobId) {
+          return storage.getBlobUrl(blobId);
+        }
 
-          return q(<string>null);
-        })
-        .then((blobId?: string) => {
-          if (blobId) {
-            return storage.getBlobUrl(blobId);
-          }
+        return q(<string>null);
+      })
+      .then((manifestBlobUrl?: string) => {
+        storagePackage = converterUtils.toStoragePackage(restPackage);
+        storagePackage.signatureKeyFingerprint = signatureKeyFingerprint;
+        if (manifestBlobUrl) {
+          storagePackage.manifestBlobUrl = manifestBlobUrl;
+        }
 
-          return q(<string>null);
-        })
-        .then((manifestBlobUrl?: string) => {
-          storagePackage = converterUtils.toStoragePackage(restPackage);
-          if (manifestBlobUrl) {
-            storagePackage.manifestBlobUrl = manifestBlobUrl;
-          }
+        storagePackage.releaseMethod = storageTypes.ReleaseMethod.Upload;
+        storagePackage.uploadTime = new Date().getTime();
+        return storage.commitPackage(accountId, appId, deploymentToReleaseTo.id, storagePackage);
+      })
+      .then((committedPackage: storageTypes.Package): Promise<void> => {
+        storagePackage.label = committedPackage.label;
+        const restPackage: restTypes.Package = converterUtils.toRestPackage(committedPackage);
 
-          storagePackage.releaseMethod = storageTypes.ReleaseMethod.Upload;
-          storagePackage.uploadTime = new Date().getTime();
-          return storage.commitPackage(accountId, appId, deploymentToReleaseTo.id, storagePackage);
-        })
-        .then((committedPackage: storageTypes.Package): Promise<void> => {
-          storagePackage.label = committedPackage.label;
-          const restPackage: restTypes.Package = converterUtils.toRestPackage(committedPackage);
+        res.setHeader("Location", urlEncode([`/apps/${appName}/deployments/${deploymentName}`]));
+        res.status(201).send({ package: restPackage }); // Send response without blocking on cleanup
 
-          res.setHeader("Location", urlEncode([`/apps/${appName}/deployments/${deploymentName}`]));
-          res.status(201).send({ package: restPackage }); // Send response without blocking on cleanup
-
-          return invalidateCachedPackage(deploymentToReleaseTo.key);
-        })
-        .then(() => processDiff(accountId, appId, deploymentToReleaseTo.id, storagePackage))
-        .finally((): void => {
-          // Cleanup; any errors before this point will still pass to the catch() block
-          fs.unlink(filePath, (err: NodeJS.ErrnoException): void => {
-            if (err) {
-              errorUtils.sendUnknownError(res, err, next);
-            }
-          });
-        })
-        .catch((error: error.CodePushError) => errorUtils.restErrorHandler(res, error, next))
-        .done();
-    });
+        return invalidateCachedPackage(deploymentToReleaseTo.key);
+      })
+      .then(() => processDiff(accountId, appId, deploymentToReleaseTo.id, storagePackage))
+      .finally(() => fs.promises.unlink(filePath).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== "ENOENT") console.error("Could not remove release upload", err.code);
+      }))
+      .catch((err: error.CodePushError) => sendReleaseError(res, err, next))
+      .done();
   });
 
   router.delete(
@@ -1043,13 +1081,15 @@ export function getManagementRouter(config: ManagementConfig): Router {
           return storage.getPackageHistory(accountId, appId, destDeployment.id);
         })
         .then((destHistory: storageTypes.Package[]) => {
-          if (sourcePackage.packageHash === getLastPackageHashWithSameAppVersion(destHistory, sourcePackage.appVersion)) {
+          const previousPackage = getLastPackageWithSameAppVersion(destHistory, info.appVersion || sourcePackage.appVersion);
+          if (isDuplicatePackage(previousPackage, sourcePackage.packageHash, sourcePackage.signatureKeyFingerprint)) {
             throw errorUtils.restError(
               errorUtils.ErrorCode.Conflict,
               "The uploaded package was not promoted because it is identical to the contents of the targeted deployment's current release."
             );
           }
 
+          signaturePolicy.requireVerifiedRelease(sourcePackage.signatureKeyFingerprint);
           const isMandatory: boolean = validationUtils.isDefined(info.isMandatory) ? info.isMandatory : sourcePackage.isMandatory;
           const newPackage: storageTypes.Package = {
             appVersion: info.appVersion ? info.appVersion : sourcePackage.appVersion,
@@ -1059,6 +1099,7 @@ export function getManagementRouter(config: ManagementConfig): Router {
             isMandatory: isMandatory,
             manifestBlobUrl: sourcePackage.manifestBlobUrl,
             packageHash: sourcePackage.packageHash,
+            signatureKeyFingerprint: sourcePackage.signatureKeyFingerprint,
             rollout: info.rollout || null,
             size: sourcePackage.size,
             uploadTime: new Date().getTime(),
@@ -1078,7 +1119,7 @@ export function getManagementRouter(config: ManagementConfig): Router {
             })
             .then(() => processDiff(accountId, appId, destDeployment.id, sourcePackage));
         })
-        .catch((error: error.CodePushError) => errorUtils.restErrorHandler(res, error, next))
+        .catch((err: error.CodePushError) => sendReleaseError(res, err, next))
         .done();
     }
   );
@@ -1152,6 +1193,7 @@ export function getManagementRouter(config: ManagementConfig): Router {
             return;
           }
 
+          signaturePolicy.requireVerifiedRelease(destinationPackage.signatureKeyFingerprint);
           const newPackage: storageTypes.Package = {
             appVersion: destinationPackage.appVersion,
             blobUrl: destinationPackage.blobUrl,
@@ -1161,6 +1203,7 @@ export function getManagementRouter(config: ManagementConfig): Router {
             isMandatory: destinationPackage.isMandatory,
             manifestBlobUrl: destinationPackage.manifestBlobUrl,
             packageHash: destinationPackage.packageHash,
+            signatureKeyFingerprint: destinationPackage.signatureKeyFingerprint,
             size: destinationPackage.size,
             uploadTime: new Date().getTime(),
             releaseMethod: storageTypes.ReleaseMethod.Rollback,
@@ -1174,7 +1217,7 @@ export function getManagementRouter(config: ManagementConfig): Router {
             return invalidateCachedPackage(deploymentToRollback.key);
           });
         })
-        .catch((error: error.CodePushError) => errorUtils.restErrorHandler(res, error, next))
+        .catch((err: error.CodePushError) => sendReleaseError(res, err, next))
         .done();
     }
   );
@@ -1221,7 +1264,11 @@ export function getManagementRouter(config: ManagementConfig): Router {
     return null;
   }
 
-  function getLastPackageHashWithSameAppVersion(history: storageTypes.Package[], appVersion: string): string {
+  function isDuplicatePackage(previous: storageTypes.Package, hash: string, signatureFingerprint?: string): boolean {
+    return previous?.packageHash === hash && (!signatureFingerprint || previous.signatureKeyFingerprint === signatureFingerprint);
+  }
+
+  function getLastPackageWithSameAppVersion(history: storageTypes.Package[], appVersion: string): storageTypes.Package {
     if (!history || !history.length) {
       return null;
     }
@@ -1232,12 +1279,12 @@ export function getManagementRouter(config: ManagementConfig): Router {
       const oldAppVersion: string = history[lastPackageIndex].appVersion;
       const oldRange: string = semver.validRange(oldAppVersion);
       const newRange: string = semver.validRange(appVersion);
-      return oldRange === newRange ? history[lastPackageIndex].packageHash : null;
+      return oldRange === newRange ? history[lastPackageIndex] : null;
     } else {
       // appVersion is not a range
       for (let i = lastPackageIndex; i >= 0; i--) {
         if (semver.satisfies(appVersion, history[i].appVersion)) {
-          return history[i].packageHash;
+          return history[i];
         }
       }
     }

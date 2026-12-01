@@ -1,24 +1,50 @@
-# CodePush API deployment on `general`
+# AWS CodePush API
 
-This fork runs beside the existing services on `general.ec2.live.blueshyft.com.au`. It is a single API process because the current Redis/S3 adapter keeps its metadata snapshot in one Redis state key.
+The API serves iOS update checks and the standalone CLI at `https://codepush.blueshyft.com.au`. The dashboard uses its own Google sign-in at `https://codepush-admin.blueshyft.com.au`. Both services run on `general.ec2.live.blueshyft.com.au` in `ap-southeast-2`. Nginx terminates TLS and forwards to the API on `127.0.0.1:3000` and the dashboard on `127.0.0.1:3001`. Keep both upstream ports and Redis off the public network. The legacy Azure service has a separate deployment lifecycle.
 
-## Runtime
+## Provision the AWS host
 
-- Do not use Docker on `general`. Install and run the Node.js service directly on the host under systemd. This EC2 image keeps Node under `/opt/node-v24.22.1/bin`, which the unit adds to its PATH.
-- Install the repository under `/opt/blueshyft/code-push-server` and build `api` with Node 24 and npm: `cd api && npm ci && npm run build`.
-- Run `deploy/codepush-api.service` as a dedicated non-login `codepush-server` user, bound to loopback on port 3000.
-- Install the root-owned `/etc/codepush/redis.env` as the second systemd environment file. It supplies local Redis DB 0 and its password; the dashboard uses DB 1.
-- Create `/etc/codepush/api.env` mode `0600` with `CODE_PUSH_SERVER_URL`, `BASE_URL=/`, `AWS_BUCKET_NAME`, `AWS_REGION`, `CDN_HOST`, `CORS_ORIGIN`, `REDIS_TLS_DISABLED=true`, and any configured CLI OAuth provider values. Do not put static AWS keys in this file; the EC2 role provides S3 access.
-- Run `sudo node deploy/bootstrap-dashboard-account.cjs` once the API is installed. It idempotently creates the dedicated `codepush-dashboard@blueshyft.com.au` API account and a 10-year dashboard key, then writes only that token to root-only `/etc/codepush-dashboard-token.env` for the dashboard service.
-- Run `sudo node deploy/bootstrap-pos-app.cjs` to idempotently create the `BlueshyftPOS` app with Staging, Preflight, and Production deployments. The deployment keys are written to root-only `/etc/codepush-deployment-keys.env`; map Development to Staging in the iOS plists.
-- Install `nginx-codepush-api.site.conf` into Nginx after the combined API/admin Let's Encrypt certificate exists. The API hostname serves native CodePush clients and the CLI; the dashboard has its own Google-SSO hostname.
+1. Install the Node 24 LTS and npm 11 runtime used on `general`. The service unit looks in `/opt/node-v24.22.1/bin` first. Install Nginx, Redis 8, and Certbot. The service runs directly under systemd as the non-login `codepush-server` user. Keep one API process because the Redis/S3 adapter holds one in-memory copy of release state.
+2. Configure the Redis server on loopback with password authentication, AOF and `appendfsync everysec`. Release metadata and the API cache use Redis database 0. Metrics and the gateway's namespaced sessions use database 1. Install the dashboard repository's `codepush-redis-backup.service` and timer and confirm the daily encrypted backup lands under `backups/redis/`.
+3. Give the EC2 instance role access to the required prefixes of the private `blueshyft-codepush-updates-136867426953-ap-southeast-2` bucket. Enable S3 Block Public Access, bucket-owner enforcement, versioning, and default encryption. Allow the CloudFront origin access control to read only `codepush/*` from this distribution. Keep `backups/*` private. Serve packages through `https://codepush-assets.blueshyft.com.au` with the regional S3 origin and the custom CloudFront hostname's `TLSv1.2_2025` policy. The instance role is shared by local processes on this EC2 host.
+4. Run the Nginx ACME bootstrap file with the API and dashboard DNS names pointed at the host. Issue the certificate covering both names, then install `nginx-codepush-api.site.conf` and the dashboard site's TLS config in `sites-available` with their matching links in `sites-enabled`. The API site includes rate limits and URI-only logging. Its public routes allow 15 requests per second per source IP with a burst of 80 and 150 per second in aggregate with a burst of 450. Nginx returns `429` when a limit is exceeded. Confirm TLS renewal and the host's existing log rotation.
+5. Create `/etc/codepush/api.env` and `/etc/codepush/redis.env` as `root:root`, mode `0600`. Use `CODE_PUSH_SERVER_URL=https://codepush.blueshyft.com.au`, `BASE_URL=/`, `AWS_REGION=ap-southeast-2`, the bucket and CDN above, dashboard CORS origin, `DEBUG_DISABLE_AUTH=false`, and the Google settings listed in [ENVIRONMENT.md](../api/ENVIRONMENT.md). Put the Redis credentials and loopback endpoint in `redis.env`. Use EC2 role credentials for AWS. The installer creates `/etc/codepush/oauth-session.env` with a random browser-cookie signing key and keeps it root-only. Preserve that file across routine deploys and host replacement.
+6. Configure separate Google Web OAuth clients for the CLI and dashboard. Use `https://codepush.blueshyft.com.au/auth/callback/google` and `https://codepush-admin.blueshyft.com.au/auth/google/callback`, respectively. Enable the Admin SDK and grant the Directory-reader service account only the domain-wide `https://www.googleapis.com/auth/admin.directory.group.readonly` scope. Set its impersonated Workspace Directory reader and `codepush-releasers@blueshyft.com.au` in both services. The API unit adds the existing `codepush-dashboard` supplementary group so it can read the Directory key at `/etc/codepush/google-directory-service-account.json`, owned by `root:codepush-dashboard` with mode `0640`.
+7. For an empty Redis install, run the API's `bootstrap-dashboard-account.cjs` and `bootstrap-pos-app.cjs` with the deployed API/Redis environment, from their documented maintenance context. These scripts initialize the dashboard service account and the POS Staging, Preflight and Production deployments. Preserve existing keys and state on normal deployments. The dashboard service credential lives in root-only `/etc/codepush-dashboard-token.env`; never give the raw token to dashboard users. Install and configure the gateway from the dashboard repository, including its separate `/etc/codepush-dashboard.env`.
 
-## AWS storage
+## Authentication and release controls
 
-The private bucket is `blueshyft-codepush-updates-136867426953-ap-southeast-2`. Package objects use the `codepush/` prefix and CloudFront serves them at `https://codepush-assets.blueshyft.com.au`. Redis backups use the `backups/redis/` prefix and are written by the host's Redis backup timer.
+The API checks Google's release group for each individual bearer identity, including existing access keys. A membership result is cached for 60 seconds. Directory errors fail closed and affect CLI management only. Offboarding removes the user from the group and revokes their issued CodePush keys. Only the dedicated dashboard service account bypasses the individual Google check. Its bearer credential can list apps and deployments, read history and metrics, patch release metadata, and roll back a specific release. It has no access-key administration, collaborator administration, ownership transfer or upload permissions. The dashboard independently checks the signed-in user's Workspace group and request origin.
 
-The instance role is attached to the shared `general` EC2 host and is available to all local processes. Its S3 policy is restricted to this bucket's package and backup prefixes.
+The upload route requires collaborator permission before Multer parses the body. Multer 2.5.0 streams at most one package into a unique file under the service's private temporary directory and uploads that same file after hashing. An upload limits the package to 200 MiB by default. ZIP processing allows at most 20,000 entries and 1 GiB of expanded data. Metrics accept existing deployments and releases only. Redis limits each deployment to 256 cached update responses, 4,096 telemetry counters and 16,384 tracked legacy clients. Update responses expire after one hour and inactive telemetry hashes after 90 days. These controls preserve the durable release state without relying on global eviction.
 
-## POS app bootstrap
+## Build, deploy and roll back
 
-The AWS server starts with empty Redis state. Register a new `BlueshyftPOS` iOS CodePush app and create `Staging`, `Preflight`, and `Production` deployments. Configure the local `code-push-standalone` CLI to publish to this API. Keep the existing Azure service and its releases unchanged while old binaries remain in the fleet.
+Run Git on the workstation. Verify the full commit hash against the private GitHub branch and use the pinned SSH hostname. Stream the Git archive from that commit to a fresh user-owned build directory on `general`. Use the existing build runtime and a clean lockfile install. The following commands assume the host already has the configs and units listed above. For a new host, install the initial API directory, Nginx site and systemd unit from the built release before enabling the services.
+
+```bash
+revision=$(git rev-parse HEAD)
+host=general.ec2.live.blueshyft.com.au
+remote_stage=$(ssh -o StrictHostKeyChecking=yes "$host" 'mktemp -d /var/tmp/codepush-release.XXXXXX')
+git archive "$revision" api deploy |
+  ssh -o StrictHostKeyChecking=yes "$host" "tar -xf - -C '$remote_stage'"
+ssh -o StrictHostKeyChecking=yes "$host" "cd '$remote_stage' &&
+  printf '%s\n' '$revision' > .source-revision &&
+  export PATH=/opt/node-v24.22.1/bin:\$PATH &&
+  npm --prefix api ci --ignore-scripts --no-audit --no-fund &&
+  npm --prefix api run build &&
+  sudo bash deploy/install-aws-release.sh '$remote_stage' '$revision'"
+```
+
+The installer takes a Redis backup, saves the previous API path and unit/site files, installs the root-owned build under `/opt/blueshyft/code-push-server/releases/<revision>/`, and activates it through the `api` symlink. It checks Nginx configuration, restarts the API, reloads Nginx, and checks local and HTTPS health. A failed activation restores the previous code and configs. The installer prints the rollback directory. To roll back a healthy release later, run the deployed script with `--rollback <printed-directory>`. Restoring a backup of Redis is a separate recovery operation because an ordinary code rollback must preserve any releases made since the backup. Keep the previous code, config and Redis backup until you've verified the release.
+
+Check both HTTPS health paths, the CLI's read-only `whoami` and deployment listing, dashboard access using Google SSO, and a normal update check for the installed binary range in Staging, Preflight and Production. Follow update URLs with a HEAD request to confirm CloudFront serves the existing package. Check loopback listeners, the latest Redis backup and service logs after restarting. For a local regression pass with Node 24 and an available `redis-server`, run `npm --prefix api run build` then `node --test api/test/aws-security.test.cjs`.
+
+## Enable release signing
+
+CodePush's RSA signature is separate from Apple IPA signing. Put the RSA private key in the approved release workstation or signing service, and distribute the public key to the API and POS source. Keep the private key off the EC2 host, out of Git and out of IPAs. Use at least RSA 2048, and record the public key's SHA-256 fingerprint and owner in the release runbook.
+
+1. Install the public PEM on EC2 as `/etc/codepush/release-signing-public.pem` with access for `codepush-server`. Add `CODEPUSH_PACKAGE_PUBLIC_KEY_FILE` pointing to it in `api.env`. Leave `REQUIRE_SIGNED_CODEPUSH_RELEASES=false` for initial rollout. The server will validate matching signatures and record the verified key fingerprint in release metadata.
+2. Grant the intended publishers access to the signing workflow. Pass `--privateKeyPath /secure/path/to/codepush-private.pem` to the existing CLI's `release-react` for Staging, keeping the normal POS build, native version range and Bugsnag source-map steps. Promote the exact validated Staging package through Preflight and Production. Use a new native minor range and verify both a valid signed update and rejection of an unsigned update before fleet rollout.
+3. Embed the same public PEM string as `CodePushPublicKey` in the POS iOS Info.plists when rebuilding the four schemes. Development maps to Staging. Ship through the regular native IPA/MDM process. Already installed binaries trust only what was embedded at build time.
+4. After exercising proper signed releases and signed rollback targets for all active deployments, set `REQUIRE_SIGNED_CODEPUSH_RELEASES=true` in `api.env` and restart the API. The server then rejects unsigned uploads and refuses to promote or roll back to a release whose recorded key fingerprint differs. Older packages remain available to older binaries through their existing update paths. Prefer rolling forward with a signed package when there is no compatible signed rollback target.

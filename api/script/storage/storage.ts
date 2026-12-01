@@ -98,6 +98,7 @@ export interface Package {
   originalDeployment?: string; // Set on "Promote"
   originalLabel?: string; // Set on "Promote" and "Rollback"
   packageHash: string;
+  signatureKeyFingerprint?: string;
   releasedBy?: string;
   releaseMethod?: string; // "Upload", "Promote" or "Rollback". Unknown if unspecified
   rollout?: number;

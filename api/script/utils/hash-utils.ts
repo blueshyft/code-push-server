@@ -28,7 +28,10 @@ try {
 import Promise = q.Promise;
 const HASH_ALGORITHM = "sha256";
 
-const CODEPUSH_METADATA = '.codepushrelease';
+const CODEPUSH_METADATA = ".codepushrelease";
+const MAX_RELEASE_SIGNATURE_BYTES = 8192;
+const MAX_ARCHIVE_ENTRIES = 20000;
+const MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024;
 
 export function generatePackageHashFromDirectory(directoryPath: string, basePath: string): Promise<string> {
   if (!fs.lstatSync(directoryPath).isDirectory()) {
@@ -40,7 +43,7 @@ export function generatePackageHashFromDirectory(directoryPath: string, basePath
   });
 }
 
-export function generatePackageManifestFromZip(filePath: string): Promise<PackageManifest> {
+export function generatePackageManifestFromZip(filePath: string, readSignature = false): Promise<PackageManifest> {
   const deferred: q.Deferred<PackageManifest> = q.defer<PackageManifest>();
   const reject = (error: Error) => {
     if (deferred.promise.isPending()) {
@@ -66,7 +69,14 @@ export function generatePackageManifestFromZip(filePath: string): Promise<Packag
 
     zipFile = openedZipFile;
     const fileHashesMap = new Map<string, string>();
+    const archivePaths = new Set<string>();
+    let releaseSignature: string;
+    let uncompressedBytes = 0;
     const hashFilePromises: q.Promise<void>[] = [];
+    if (zipFile.entryCount > MAX_ARCHIVE_ENTRIES) {
+      reject(new InvalidReleaseArchiveError("The release archive contains too many entries."));
+      return;
+    }
 
     // Read each entry in the archive sequentially and generate a hash for it.
     zipFile.readEntry();
@@ -76,6 +86,17 @@ export function generatePackageManifestFromZip(filePath: string): Promise<Packag
       })
       .on("entry", (entry: any): void => {
         const fileName: string = PackageManifest.normalizePath(entry.fileName);
+        const isSignature = readSignature && (fileName === CODEPUSH_METADATA || fileName.endsWith("/" + CODEPUSH_METADATA));
+        uncompressedBytes += entry.uncompressedSize;
+        if (uncompressedBytes > MAX_UNCOMPRESSED_BYTES || (isSignature && entry.uncompressedSize > MAX_RELEASE_SIGNATURE_BYTES)) {
+          reject(new InvalidReleaseArchiveError("The uncompressed release archive or its signature is too large."));
+          return;
+        }
+        if (readSignature && (archivePaths.has(fileName) || (isSignature && releaseSignature !== undefined))) {
+          reject(new InvalidReleaseArchiveError("The release archive contains duplicate paths or signatures."));
+          return;
+        }
+        archivePaths.add(fileName);
         if (PackageManifest.isIgnored(fileName)) {
           zipFile.readEntry();
           return;
@@ -87,20 +108,46 @@ export function generatePackageManifestFromZip(filePath: string): Promise<Packag
             return;
           }
 
-          hashFilePromises.push(
-            hashStream(readStream).then((hash: string) => {
+          if (isSignature) {
+            const signature = readSignatureStream(readStream);
+            hashFilePromises.push(signature.then((buffer) => {
+              releaseSignature = buffer.toString("utf8");
+              fileHashesMap.set(fileName, crypto.createHash(HASH_ALGORITHM).update(buffer).digest("hex"));
+              zipFile.readEntry();
+            }, reject));
+          } else {
+            hashFilePromises.push(hashStream(readStream).then((hash) => {
               fileHashesMap.set(fileName, hash);
               zipFile.readEntry();
-            }, reject)
-          );
+            }, reject));
+          }
         });
       })
       .on("end", (): void => {
-        q.all(hashFilePromises).then(() => resolve(new PackageManifest(fileHashesMap)), reject);
+        q.all(hashFilePromises).then(() => resolve(new PackageManifest(fileHashesMap, releaseSignature)), reject);
       });
   });
 
   return deferred.promise.finally(() => zipFile && zipFile.close());
+}
+
+export class InvalidReleaseArchiveError extends Error {}
+
+function readSignatureStream(input: stream.Readable): Promise<Buffer> {
+  const result = q.defer<Buffer>();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  input.on("error", result.reject);
+  input.on("data", (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > MAX_RELEASE_SIGNATURE_BYTES) {
+      input.destroy(new InvalidReleaseArchiveError("The release signature is too large."));
+      return;
+    }
+    chunks.push(chunk);
+  });
+  input.on("end", () => result.resolve(Buffer.concat(chunks)));
+  return result.promise;
 }
 
 export function generatePackageManifestFromDirectory(directoryPath: string, basePath: string): Promise<PackageManifest> {
@@ -175,7 +222,7 @@ export function hashStream(readStream: stream.Readable): Promise<string> {
 export class PackageManifest {
   private _map: Map<string, string>;
 
-  public constructor(map?: Map<string, string>) {
+  public constructor(map?: Map<string, string>, public readonly releaseSignature?: string) {
     if (!map) {
       map = new Map<string, string>();
     }
