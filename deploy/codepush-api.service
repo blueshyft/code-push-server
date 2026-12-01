@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 User=codepush-server
 Group=codepush-server
+SupplementaryGroups=codepush-dashboard
 WorkingDirectory=/opt/blueshyft/code-push-server/api
 EnvironmentFile=/etc/codepush/api.env
 EnvironmentFile=/etc/codepush/redis.env

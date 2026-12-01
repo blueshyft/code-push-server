@@ -89,6 +89,10 @@
             <a href="<%=base_url%>auth/<%=action%>/github"><img class="github" src="images/GitHub.png"> GitHub</a>
             <span class="spacer"/>
         <% } %>
+        <% if (isGoogleAuthenticationEnabled) { %>
+            <a href="<%=base_url%>auth/<%=action%>/google">Google</a>
+            <span class="spacer"/>
+        <% } %>
         <% if (isMicrosoftAuthenticationEnabled) { %>
             <a href="<%=base_url%>auth/<%=action%>/microsoft"><img class="microsoft" src="images/windows10.png"> Microsoft (Personal)</a>
             <span class="spacer"/>

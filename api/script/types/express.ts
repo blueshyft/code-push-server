@@ -7,7 +7,7 @@ declare namespace Express {
   }
 
   export interface Request {
-    user: any;
+    user?: any;
     session?: Session;
   }
 }

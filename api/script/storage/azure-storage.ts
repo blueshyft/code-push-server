@@ -271,6 +271,7 @@ export class AzureStorage implements storage.Storage {
     const updates: any = {
       azureAdId: updateProperties.azureAdId,
       gitHubId: updateProperties.gitHubId,
+      googleId: updateProperties.googleId,
       microsoftId: updateProperties.microsoftId,
     };
 

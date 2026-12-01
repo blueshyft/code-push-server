@@ -18,8 +18,9 @@ Copy `.env.example` to a local environment file for development. Production valu
 
 Required values include `CODE_PUSH_SERVER_URL`, `AWS_BUCKET_NAME`, `AWS_REGION`, `CDN_HOST`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_DB`, `REDIS_KEY`, and `USE_REDIS_AUTH=true`. The full variable list and requirements are in [`ENVIRONMENT.md`](./ENVIRONMENT.md).
 
-For CLI account registration/login, configure a GitHub or Microsoft OAuth application with callbacks on `https://codepush.blueshyft.com.au`. The dashboard's Google login and group allowlist are handled by the separate frontend gateway.
+For CLI account registration/login, configure the standalone Google OAuth client separately from the dashboard client. Google login requires a verified Blueshyft email and membership in `codepush-releasers@blueshyft.com.au`. The API checks membership through the read-only Directory service account; the dashboard's Google login and group allowlist are handled by the separate frontend gateway.
 
+- Google: authorized origin `https://codepush.blueshyft.com.au`, callback `https://codepush.blueshyft.com.au/auth/callback/google`.
 - GitHub: homepage `https://codepush.blueshyft.com.au`, callback `https://codepush.blueshyft.com.au/auth/callback/github`.
 - Microsoft work accounts: `https://codepush.blueshyft.com.au/auth/callback/azure-ad`.
 - Microsoft personal accounts: `https://codepush.blueshyft.com.au/auth/callback/microsoft`.

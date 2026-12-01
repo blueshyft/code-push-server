@@ -86,6 +86,7 @@ export function toRestAccount(storageAccount: Storage.Account): Account {
 
   if (storageAccount.azureAdId) restAccount.linkedProviders.push("AAD");
   if (storageAccount.gitHubId) restAccount.linkedProviders.push("GitHub");
+  if (storageAccount.googleId) restAccount.linkedProviders.push("Google");
   if (storageAccount.microsoftId) restAccount.linkedProviders.push("Microsoft");
 
   return restAccount;

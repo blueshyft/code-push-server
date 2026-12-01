@@ -16,7 +16,11 @@ In production on EC2, the AWS SDK uses the instance profile attached to `general
 ## Server and CLI authentication
 
 - `CODE_PUSH_SERVER_URL`: public API origin, `https://codepush.blueshyft.com.au`.
-- `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`, or `MICROSOFT_CLIENT_ID` and `MICROSOFT_CLIENT_SECRET`: backend OAuth provider configuration used by the standalone CLI's account registration/login flows.
+- `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`: optional Google OAuth provider credentials for standalone CLI registration/login. Register the callback `https://codepush.blueshyft.com.au/auth/callback/google` and the authorized origin `https://codepush.blueshyft.com.au`. The Google strategy accepts only verified Google email addresses in the `GOOGLE_ALLOWED_GROUP_EMAIL` group.
+- `GOOGLE_ALLOWED_GROUP_EMAIL`: Workspace group allowed to register, log in, and link Google accounts. Set to `codepush-releasers@blueshyft.com.au` for this deployment.
+- `GOOGLE_DIRECTORY_SERVICE_ACCOUNT_FILE` and `GOOGLE_DIRECTORY_SUBJECT`: path to the service-account JSON key and the Workspace Admin subject to impersonate for group membership checks. The service account needs only the `admin.directory.group.readonly` domain-wide delegated scope; membership results are cached for 60 seconds and Directory errors fail closed.
+- `ALLOWED_EMAIL_DOMAINS`: optional comma-separated email-domain allowlist. Set this to `blueshyft.com.au` for this deployment. Domain comparisons require the exact `@domain` suffix.
+- `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`, or `MICROSOFT_CLIENT_ID` and `MICROSOFT_CLIENT_SECRET`: alternative backend OAuth providers used by the standalone CLI's account registration/login flows.
 - `CORS_ORIGIN`: dashboard origin (`https://codepush-admin.blueshyft.com.au`). The dashboard's Google OAuth/group authentication is implemented in the separate `code-push-frontend` service.
 
 ## Optional settings

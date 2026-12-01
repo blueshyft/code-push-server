@@ -41,6 +41,7 @@ export interface Account {
   /*generated*/ createdTime: number;
   /*const*/ email: string;
   gitHubId?: string;
+  googleId?: string;
   /*generated*/ id?: string;
   microsoftId?: string;
   /*const*/ name: string;

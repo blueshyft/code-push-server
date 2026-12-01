@@ -2,11 +2,14 @@
 // Licensed under the MIT License.
 
 import * as cookieSession from "cookie-session";
+import * as fs from "fs";
 import { Request, Response, Router, RequestHandler } from "express";
+import { google } from "googleapis";
 import * as passport from "passport";
 const passportActiveDirectory = require("passport-azure-ad");
 import * as passportBearer from "passport-http-bearer";
 import * as passportGitHub from "passport-github2";
+import * as passportGoogle from "passport-google-oauth20";
 import * as passportWindowsLive from "passport-windowslive";
 import * as q from "q";
 import * as superagent from "superagent"
@@ -36,16 +39,21 @@ interface EmailAccount {
   value: string;
   type?: string;
   primary?: boolean;
+  verified?: boolean;
 }
 
 export class PassportAuthentication {
   private static AZURE_AD_PROVIDER_NAME = "azure-ad";
   private static GITHUB_PROVIDER_NAME = "github";
+  private static GOOGLE_PROVIDER_NAME = "google";
   private static MICROSOFT_PROVIDER_NAME = "microsoft";
 
   private _cookieSessionMiddleware: RequestHandler;
   private _serverUrl: string;
   private _storageInstance: storage.Storage;
+  private _googleDirectory: any;
+  private _googleAllowedGroupEmail?: string;
+  private _googleGroupMembershipCache = new Map<string, { isMember: boolean; expiresAt: number }>();
 
   constructor(config: AuthenticationConfig) {
     this._serverUrl = process.env["CODE_PUSH_SERVER_URL"];
@@ -153,6 +161,35 @@ export class PassportAuthentication {
       this.setupGitHubRoutes(router, gitHubClientId, gitHubClientSecret);
     }
 
+    const googleClientId: string = process.env["GOOGLE_CLIENT_ID"];
+    const googleClientSecret: string = process.env["GOOGLE_CLIENT_SECRET"];
+    const isGoogleAuthenticationEnabled: boolean = !!this._serverUrl && !!googleClientId && !!googleClientSecret;
+
+    if (isGoogleAuthenticationEnabled) {
+      const serviceAccountFile = process.env["GOOGLE_DIRECTORY_SERVICE_ACCOUNT_FILE"];
+      const directorySubject = process.env["GOOGLE_DIRECTORY_SUBJECT"];
+      const allowedGroupEmail = process.env["GOOGLE_ALLOWED_GROUP_EMAIL"]?.trim().toLowerCase();
+
+      if (!serviceAccountFile || !directorySubject || !allowedGroupEmail) {
+        throw new Error("Google CLI authentication requires Directory service-account, subject, and group settings");
+      }
+
+      const serviceAccountCredentials = JSON.parse(fs.readFileSync(serviceAccountFile, "utf8"));
+      if (serviceAccountCredentials.type !== "service_account" || !serviceAccountCredentials.client_email) {
+        throw new Error("Google Directory service-account file is invalid");
+      }
+
+      const directoryAuth = new google.auth.JWT({
+        email: serviceAccountCredentials.client_email,
+        keyFile: serviceAccountFile,
+        scopes: ["https://www.googleapis.com/auth/admin.directory.group.readonly"],
+        subject: directorySubject,
+      });
+      this._googleDirectory = google.admin({ version: "directory_v1", auth: directoryAuth });
+      this._googleAllowedGroupEmail = allowedGroupEmail;
+      this.setupGoogleRoutes(router, googleClientId, googleClientSecret);
+    }
+
     // See https://msdn.microsoft.com/en-us/library/hh243649.aspx for more information.
     // MICROSOFT_CLIENT_ID:     The client ID you received from Microsoft when registering an app.
     // MICROSOFT_CLIENT_SECRET: The client secret you received from Microsoft when registering an app.
@@ -171,7 +208,7 @@ export class PassportAuthentication {
       if (baseUrl === '//') {
         baseUrl = '/'
       }
-      res.render("authenticate", { base_url: baseUrl, action: "login", isGitHubAuthenticationEnabled, isMicrosoftAuthenticationEnabled });
+      res.render("authenticate", { base_url: baseUrl, action: "login", isGitHubAuthenticationEnabled, isGoogleAuthenticationEnabled, isMicrosoftAuthenticationEnabled });
     });
 
     router.get("/auth/link", this._cookieSessionMiddleware, (req: Request, res: Response): any => {
@@ -180,7 +217,7 @@ export class PassportAuthentication {
       if (baseUrl === '//') {
         baseUrl = '/'
       }
-      res.render("authenticate", { base_url: baseUrl, action: "link", isGitHubAuthenticationEnabled, isMicrosoftAuthenticationEnabled });
+      res.render("authenticate", { base_url: baseUrl, action: "link", isGitHubAuthenticationEnabled, isGoogleAuthenticationEnabled, isMicrosoftAuthenticationEnabled });
     });
 
     router.get("/auth/register", this._cookieSessionMiddleware, (req: Request, res: Response): any => {
@@ -189,7 +226,7 @@ export class PassportAuthentication {
       if (baseUrl === '//') {
         baseUrl = '/'
       }
-      res.render("authenticate", { base_url: baseUrl, action: "register", isGitHubAuthenticationEnabled, isMicrosoftAuthenticationEnabled });
+      res.render("authenticate", { base_url: baseUrl, action: "register", isGitHubAuthenticationEnabled, isGoogleAuthenticationEnabled, isMicrosoftAuthenticationEnabled });
     });
 
     return router;
@@ -216,6 +253,32 @@ export class PassportAuthentication {
     return emailAddress;
   }
 
+  private static getVerifiedGoogleEmailAddress(user: passportGoogle.Profile): string {
+    const verifiedEmail = user.emails?.find((email) => email.verified)?.value;
+    return verifiedEmail && user._json.email_verified !== false ? verifiedEmail : undefined;
+  }
+
+  private async isGoogleGroupMember(email: string): globalThis.Promise<boolean> {
+    const directory = this._googleDirectory;
+    const groupEmail = this._googleAllowedGroupEmail;
+    if (!directory || !groupEmail) throw new Error("Google Directory group authorization is not configured");
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const cached = this._googleGroupMembershipCache.get(normalizedEmail);
+    if (cached && Date.now() < cached.expiresAt) return cached.isMember;
+
+    const response = await directory.members.hasMember({
+      groupKey: groupEmail,
+      memberKey: normalizedEmail,
+    });
+    const isMember = response.data.isMember === true;
+    this._googleGroupMembershipCache.set(normalizedEmail, {
+      isMember,
+      expiresAt: Date.now() + 60_000,
+    });
+    return isMember;
+  }
+
   public static isAccountRegistrationEnabled(): boolean {
     const value: string = process.env["ENABLE_ACCOUNT_REGISTRATION"] || "true";
 
@@ -236,6 +299,8 @@ export class PassportAuthentication {
         return account.azureAdId;
       case PassportAuthentication.GITHUB_PROVIDER_NAME:
         return account.gitHubId;
+      case PassportAuthentication.GOOGLE_PROVIDER_NAME:
+        return account.googleId;
       case PassportAuthentication.MICROSOFT_PROVIDER_NAME:
         return account.microsoftId;
       default:
@@ -250,6 +315,9 @@ export class PassportAuthentication {
         return;
       case PassportAuthentication.GITHUB_PROVIDER_NAME:
         account.gitHubId = id;
+        return;
+      case PassportAuthentication.GOOGLE_PROVIDER_NAME:
+        account.googleId = id;
         return;
       case PassportAuthentication.MICROSOFT_PROVIDER_NAME:
         account.microsoftId = id;
@@ -302,7 +370,10 @@ export class PassportAuthentication {
       "/auth/callback/" + providerName,
       limiter,
       this._cookieSessionMiddleware,
-      passport.authenticate(strategyName, { failureRedirect: "/auth/login/" + providerName, session: false }),
+      passport.authenticate(strategyName, {
+        failureRedirect: providerName === PassportAuthentication.GOOGLE_PROVIDER_NAME ? "/auth/login" : "/auth/login/" + providerName,
+        session: false,
+      }),
       (req: Request, res: Response, next: (err?: any) => void): any => {
         const action: string = req.session["action"];
         const hostname: string = req.session["hostname"];
@@ -313,7 +384,13 @@ export class PassportAuthentication {
           return;
         }
 
-        const emailAddress: string = PassportAuthentication.getEmailAddress(user);
+        const emailAddress: string = providerName === PassportAuthentication.GOOGLE_PROVIDER_NAME
+          ? PassportAuthentication.getVerifiedGoogleEmailAddress(user as passportGoogle.Profile)
+          : PassportAuthentication.getEmailAddress(user);
+        if (!emailAddress && providerName === PassportAuthentication.GOOGLE_PROVIDER_NAME) {
+          restErrorUtils.sendForbiddenPage(res, "Google did not return a verified email address. Please use a verified Blueshyft Google account.");
+          return;
+        }
         if (!emailAddress && providerName === PassportAuthentication.MICROSOFT_PROVIDER_NAME) {
           const message: string =
             "You've successfully signed in your Microsoft account, but we couldn't get an email address from it." +
@@ -330,7 +407,11 @@ export class PassportAuthentication {
         }
 
         const allowedEmailDomains: string[] = process.env["ALLOWED_EMAIL_DOMAINS"] ? process.env["ALLOWED_EMAIL_DOMAINS"].split(",") : [];
-        if (allowedEmailDomains.length > 0 && !allowedEmailDomains.some((domain: string) => emailAddress.endsWith(domain))) {
+        const normalizedEmail = emailAddress.toLowerCase();
+        if (allowedEmailDomains.length > 0 && !allowedEmailDomains.some((domain: string) => {
+          const normalizedDomain = domain.trim().toLowerCase().replace(/^@/, "");
+          return normalizedDomain.length > 0 && normalizedEmail.endsWith(`@${normalizedDomain}`);
+        })) {
           restErrorUtils.sendForbiddenPage(res, "You are not registered with the service using this provider account.");
           return;
         }
@@ -473,6 +554,38 @@ export class PassportAuthentication {
         options,
         (accessToken: string, refreshToken: string, profile: passportGitHub.Profile, done: (err?: any, user?: any) => void): void => {
           done(/*err*/ null, profile);
+        }
+      )
+    );
+
+    this.setupCommonRoutes(router, providerName, strategyName);
+  }
+
+  private setupGoogleRoutes(router: Router, googleClientId: string, googleClientSecret: string): void {
+    const providerName = PassportAuthentication.GOOGLE_PROVIDER_NAME;
+    const strategyName = "google";
+    const options: passportGoogle.StrategyOptions = {
+      clientID: googleClientId,
+      clientSecret: googleClientSecret,
+      callbackURL: this.getCallbackUrl(providerName),
+      scope: ["email", "profile"],
+      state: true,
+    };
+
+    passport.use(
+      new passportGoogle.Strategy(
+        options,
+        (accessToken: string, refreshToken: string, profile: passportGoogle.Profile, done: (error: any, user: any) => void): void => {
+          const emailAddress = PassportAuthentication.getVerifiedGoogleEmailAddress(profile);
+          if (!emailAddress) {
+            done(/*err*/ null, /*user*/ false);
+            return;
+          }
+
+          this.isGoogleGroupMember(emailAddress).then(
+            (isMember) => done(/*err*/ null, isMember ? profile : /*user*/ false),
+            (error) => done(error, undefined)
+          );
         }
       )
     );
