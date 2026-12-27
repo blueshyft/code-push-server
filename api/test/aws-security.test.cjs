@@ -209,3 +209,22 @@ test("concurrent signed uploads publish the corresponding file and strict policy
   await app.post(deploymentPath("Staging") + "/promote/Production")
     .set("Authorization", bearer(ownerToken)).send({ packageInfo: { label: "v1" } }).expect(400);
 });
+
+test("release accepts a deflated bundle spanning multiple ZIP read buffers", async () => {
+  // Small fixtures never exposed the stream stall seen with multi-megabyte Metro bundles.
+  const bundle = crypto.randomBytes(2 * 1024 * 1024).toString("base64");
+  const archive = await getSignedRelease(bundle);
+  assert.ok(archive.length > 1024 * 1024 && archive.length < bundle.length);
+  const response = await request(server).post(deploymentPath("Staging") + "/release")
+    .set("Authorization", bearer(ownerToken))
+    .field("packageInfo", JSON.stringify({ appVersion: range }))
+    .attach("package", archive, "release.zip")
+    .timeout({ deadline: 10000 })
+    .expect(201);
+  const published = response.body.package;
+  assert.deepEqual(objects.get(published.blobUrl.split("/").at(-1)), archive);
+  const { body } = await request(server).get("/updateCheck")
+    .query({ deploymentKey: deployments.Staging, appVersion: "3.8.0" }).expect(200);
+  assert.equal(body.updateInfo.packageHash, published.packageHash);
+  assert.equal(body.updateInfo.label, published.label);
+});
